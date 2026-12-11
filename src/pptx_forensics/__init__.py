@@ -5,7 +5,7 @@ from .pdf import extract_pdf
 from .config import load_dotenv
 from .metrics import compute_metrics
 from .models import DECKIR_SCHEMA, DECKIR_SCHEMA_VERSION, EVIDENCE_STATUSES, IMAGE_ROLES, DeckIR, ExtractionReport
-from .ocr import OcrAdapter, OcrResult, TesseractOcrAdapter, run_ocr
+from .ocr import OcrAdapter, OcrResult, TesseractOcrAdapter, run_ocr, run_page_ocr
 from .diagrams import add_native_diagram_evidence, classify_raster_failure_classes, reconstruct_diagrams, reconstruct_raster_diagrams
 from .render import parse_slide_range, render_selected_pdf_pages, render_selected_slides
 from .validation import validate_with_openxml_sdk
@@ -31,7 +31,6 @@ from .deck_evaluation import (
     DECK_COMPONENT_POINTS,
     DECK_SEMANTIC_SCHEMA_VERSION,
     EVALUATION_SCHEMA_VERSION,
-    MISSING_EVIDENCE_PENALTY,
     PROPOSAL_COMPONENT_WEIGHTS,
     PROPOSAL_COMPONENT_POINTS,
     PROPOSAL_STRENGTH_WEIGHT,
@@ -55,13 +54,11 @@ from .deck_evaluation import (
     validate_semantic_payload,
 )
 from .ranking import (
-    BucketThresholds,
     SubmissionResult,
     assign_ranks,
     bucket_for_score,
     discover_sources,
     infer_ps_id,
-    infer_team,
     normalize_ps_id,
     rank_submissions,
     render_evaluation_markdown,
@@ -99,6 +96,7 @@ __all__ = [
     "render_selected_slides",
     "render_selected_pdf_pages",
     "run_ocr",
+    "run_page_ocr",
     "reconstruct_raster_diagrams",
     "validate_with_openxml_sdk",
     "GeminiVisionAdapter",
@@ -138,7 +136,6 @@ __all__ = [
     "DECK_COMPONENT_WEIGHTS",
     "DECK_COMPONENT_POINTS",
     "DECK_SEMANTIC_SCHEMA_VERSION",
-    "MISSING_EVIDENCE_PENALTY",
     "REVIEW_AREAS",
     "REVIEW_DECISIONS",
     "SCORE_SCALE",
@@ -154,13 +151,11 @@ __all__ = [
     "load_problem_statement",
     "validate_problem_statement",
     "validate_semantic_payload",
-    "BucketThresholds",
     "SubmissionResult",
     "assign_ranks",
     "bucket_for_score",
     "discover_sources",
     "infer_ps_id",
-    "infer_team",
     "normalize_ps_id",
     "rank_submissions",
     "render_evaluation_markdown",

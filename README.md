@@ -10,8 +10,8 @@ evidence is called out instead of guessed, and runs are reproducible.
 - **Reads files natively.** PPTX is parsed as OOXML and PDF as PDF objects.
   Text, shapes, layout, images and diagrams come straight from the file, not
   from screenshots.
-- **AI is optional.** With a Gemini API key it scores proposal quality and
-  checks rendered slides. Without one it still scores deck quality offline.
+- **Offline by default.** It scores deck quality locally. Pass `--gemini` to
+  send extracted evidence to Gemini and enable proposal scoring and ranking.
 - **One bad file never stops a batch.** Failures get a `REVIEW` report and
   the run continues.
 
@@ -25,32 +25,36 @@ cd _EVA
 python -m venv .venv && source .venv/bin/activate
 pip install ".[pptx,ocr]"
 
-cp .env.example .env          # add your GEMINI_API_KEY (optional)
 mkdir -p submissions          # put your .pptx / .ppt / .pdf files here
 review-submissions --problem problem.json
 ```
 
-Results land in `evidence/`:
+Create `problem.json` using the example below. For a full ranking, configure
+`GEMINI_API_KEY` and run `review-submissions --problem problem.json --gemini`.
+Name each file after its team (e.g. `submissions/Team Rocket.pdf`); the
+filename is used as the team name in reports. Results land in `evidence/`:
 
 ```text
 evidence/
   ranking.md                              leaderboard, grouped by problem statement
-  <problem-id>/<team>-<file>-<hash>/report.md   one scorecard per submission
+  <problem-id>/<submission-id>/report.md   one scorecard per submission
 ```
 
 ### With Docker
 
 ```bash
 docker build -t document-forensics .
-docker run --rm --env-file .env \
+docker run --rm \
   -v "$PWD/submissions:/workspace/submissions:ro" \
   -v "$PWD/problem.json:/workspace/problem.json:ro" \
   -v "$PWD/evidence:/workspace/evidence" \
   document-forensics review-submissions --problem problem.json
 ```
 
-The image already includes Tesseract (OCR), Poppler (PDF rendering) and
-LibreOffice (`.ppt` conversion).
+The image includes Tesseract (OCR), Poppler (PDF rendering), LibreOffice
+(`.ppt` conversion), and `rsvg-convert`. Aurochs and Bun are optional external
+tools for PPTX rendering. For cloud scoring, pass `--env-file .env` to
+`docker run` and `--gemini` to `review-submissions`.
 
 ## The problem statement
 
@@ -73,8 +77,13 @@ are relative, so they don't need to add up to anything:
 | --- | --- |
 | All decks answer the same problem | `--problem problem.json` |
 | Decks answer different problems | `--problem-dir problems/` (one JSON per problem, matched by `id` or filename) |
-| Smart India Hackathon decks | Omit both. The tool reads the PS ID from the slides (e.g. `SIH26168`) and fetches it from the official SIH site. Use `--sih-url` to pick another edition. |
-| Force one PS ID for every deck | `--ps-id 26168` |
+| Smart India Hackathon decks | `--sih` opts into the official SIH catalogue. Use `--sih-url` with it to pick another edition. |
+
+With `--problem-dir` or `--sih`, the tool checks the problem ID on the slides,
+in the filename, and in the containing folder if it is named e.g. `SIH26168`.
+Conflicting or missing IDs go to `REVIEW` without a guessed proposal score.
+Scraped requirements are automatically derived; use local, reviewed problem
+JSON files for an official judging run.
 
 To save an SIH problem statement locally: `scrape-problem 26168`. It writes
 `problems/26168.json`.
@@ -92,20 +101,19 @@ Each deck gets a score out of 100:
 | Prototype / implementation evidence | 5 | Narrative flow | 4 |
 | | | Layout and use of space | 3 |
 
-- **Proposal strength needs Gemini.** Without a key, proposal scores and the
-  final score stay empty (`REVIEW`). Deck quality is still scored from the
-  slide geometry.
-- **Missing evidence costs points.** Each missing-evidence item deducts 10
-  points from that criterion's 0–100 score (never below zero). Change it with
-  `--missing-evidence-penalty`.
+- **Proposal strength needs opt-in and a key.** Otherwise proposal and final
+  scores stay empty (`REVIEW`). Deck quality is still scored locally.
+- **Missing evidence is reported, not deducted.** Gaps are listed per criterion
+  and already reflected in that criterion's score. Requirement IDs must match
+  the configured problem; a model headline score cannot bypass the weights.
 - **Quality penalty.** A rendered-slide review can subtract up to 4 deck points
   for repeated, visible problems such as filler text, garbled labels or
   irrelevant decoration. It never guesses whether AI wrote the deck, and color
   variety alone is never penalized.
 - **Buckets.** `A - Excellent` (85+), `B - Strong` (70+), `C - Promising`
   (55+), `D - Needs work`, and `REVIEW` for anything that couldn't be scored.
-  Adjust with `--excellent-threshold`, `--strong-threshold` and
-  `--promising-threshold`.
+  The versioned rubric and buckets are fixed. There are no manual score or
+  rank overrides. Exact scoring ties share a rank.
 
 ## Common options
 
@@ -116,9 +124,9 @@ Each deck gets a score out of 100:
 | `review-submissions a.pptx b.pdf` | Score specific files instead of `./submissions` |
 | `--input-dir DIR` | Read a different folder (repeatable) |
 | `--output-dir DIR` | Write reports somewhere other than `./evidence` |
-| `--skip-semantic` | No Gemini calls: offline, free, deck quality only |
-| `--native-only` | Fastest run: skip rendering, OCR, diagrams and vision |
-| `--fresh-semantic` | Ignore cached Gemini scores and ask again |
+| `--gemini` | Opt into sending extracted text and selected slide images to Gemini |
+| `--native-only` | Skip rendering and OCR but keep native layout scoring. Combine with `--gemini` for text-only semantic scoring. |
+| `--fresh-semantic` | Ignore cached Gemini scores for this run; requires `--gemini` |
 | `--quiet` | Hide per-file progress |
 
 ## Configuration
@@ -128,15 +136,17 @@ environment variables always win over `.env`.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | none | Enables semantic scoring and vision. Leave it unset for offline runs. |
+| `GEMINI_API_KEY` | none | Authenticates explicitly requested Gemini features. Setting a key alone never sends a deck. |
 | `GEMINI_MODEL` | `gemini-2.5-flash` | Model for slide vision. Semantic scoring always uses `gemini-2.5-flash`. |
 | `AUROCHS_ROOT` | none | PPTX slide renderer checkout; set to `vendor/aurochs` after running the fetch script (see [Optional tools](#optional-tools)) |
 | `XDG_CACHE_HOME` | `~/.cache` | Where render, OCR and Gemini caches live |
 
-Gemini requests send selected slide images and extracted text to Google, so
-check that's acceptable for your data first. Responses are cached under
-`$XDG_CACHE_HOME/pptx-forensics/`, so re-runs on unchanged decks cost nothing.
-Delete the cache, or pass `--fresh-semantic`, to re-score.
+Gemini requests can send extracted text and selected images to Google. Batch
+ranking does not run a separate Gemini Vision pass. Single-file vision is
+explicitly requested with `--vision-slides` or `--vision-assets`. Cached
+results under `$XDG_CACHE_HOME/pptx-forensics/` may contain derived submission
+content; keep the cache private. Unchanged supported requests reuse cached
+responses; pass `--fresh-semantic` with `--gemini` to request a new score.
 
 ## Optional tools
 
@@ -145,17 +155,20 @@ unavailable and the rest of the run continues.
 
 | Tool | Enables | Install |
 | --- | --- | --- |
-| Tesseract | OCR on images inside slides | `sudo apt install tesseract-ocr` |
+| Tesseract | OCR on slide images and PDF pages without native text | `sudo apt install tesseract-ocr` |
 | Poppler | PDF page rendering | `sudo apt install poppler-utils` |
 | LibreOffice | `.ppt` input | `sudo apt install libreoffice-impress` |
-| Bun + Aurochs | PPTX slide rendering | `./scripts/fetch_aurochs_renderer.sh` |
+| Bun + Aurochs | PPTX SVG rendering | `./scripts/fetch_aurochs_renderer.sh` |
+| `rsvg-convert` | Bounded PPTX PNGs for visual scoring | `sudo apt install librsvg2-bin` |
 
 ## Troubleshooting
 
-- **Every deck lands in `REVIEW`:** `GEMINI_API_KEY` is probably missing. The run
-  prints a note at startup when it is. Use `--skip-semantic` if that's intended.
+- **Every deck lands in `REVIEW`:** for proposal scores, pass `--gemini` and
+  configure `GEMINI_API_KEY`. Check scorecards for coverage, model errors, and
+  missing problem IDs.
 - **"no problem statement found for PS ID …":** the deck's PS ID wasn't in
-  `--problem-dir`. Add the file or pass `--ps-id`.
+  `--problem-dir`. Add its JSON or use `--problem` when the full batch answers
+  the same statement.
 - **`.ppt` files fail:** install LibreOffice (`libreoffice` or `soffice` must be
   on `PATH`).
 - **A score looks stale:** results are cached by content. Use `--fresh-semantic`.
@@ -175,12 +188,13 @@ pptx-forensics deck.pptx --evidence-dir out/ --deck-ir-output out/deck-ir.json
 
 Use `--render-slides`, `--ocr-slides`, `--diagram-slides` and `--vision-slides`
 (e.g. `1,3-5`) to run the optional stages on chosen slides. Use `--native-only`
-for raw file facts only.
+for raw file facts only. Add `--rasterize` when rendering a PPTX to also get PNGs.
 
 **Score one extracted deck:**
 
 ```bash
 evaluate-deck --deck-ir out/deck-ir.json --problem problem.json --output evaluation.json
+evaluate-deck --deck-ir out/deck-ir.json --problem problem.json --gemini --render-dir out/rendered
 evaluate-deck --deck-ir out/deck-ir.json --deck-only     # no problem statement, deck quality only
 ```
 
@@ -239,10 +253,15 @@ input file ─► extractor.py / pdf.py    native facts (authoritative, determin
 - **Changing the rubric?** Bump `RUBRIC_VERSION` in `deck_evaluation.py` so
   cached results and fingerprints don't mix versions.
 
-Untrusted input is expected. XML is parsed with `defusedxml`, ZIP paths are
-validated, and embedded files are kept as evidence, never executed. If you find
-a security issue, report it privately rather than in a public issue.
+Inputs are subject to size, object and pixel budgets. XML is parsed with
+`defusedxml`, ZIP paths are validated, and embedded files are retained as
+inert evidence. This is a local CLI, not a sandbox: isolate the process and
+its optional third-party tools before using it to process public uploads.
+Batch reports are written even when an individual input fails; the command
+returns exit code `1` if any file failed. `REVIEW` alone is not a file failure.
 
 ## License
 
 GPL-3.0. See [`LICENSE`](LICENSE).
+
+For release changes and migration notes, see [`CHANGELOG.md`](CHANGELOG.md).
