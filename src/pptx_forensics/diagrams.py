@@ -12,7 +12,6 @@ from io import BytesIO
 import math
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
-import zipfile
 
 from .models import DeckIR, ExtractionReport
 from .ocr import OcrAdapter, run_ocr
@@ -490,6 +489,10 @@ def _load_raster(data: bytes) -> tuple[Any, int, int, str | None]:
         return None, 0, 0, "Pillow is not installed"
     try:
         with Image.open(BytesIO(data)) as opened:
+            from .limits import MAX_IMAGE_PIXELS
+
+            if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                return None, 0, 0, "image exceeds the raster analysis pixel budget"
             image = opened.convert("L")
             if max(image.size) > RASTER_MAX_DIMENSION:
                 scale = RASTER_MAX_DIMENSION / max(image.size)
@@ -809,12 +812,28 @@ def classify_raster_failure_classes(
     return [failure for failure in RASTER_FAILURE_CLASSES if failure in failures]
 
 
+def _raster_pixels(data: bytes | None, ocr_lines: list[dict[str, Any]]) -> tuple[Any, ...]:
+    image, width, height, error = _load_raster(data or b"") if data is not None else (None, 0, 0, "image asset is unavailable")
+    if image is None:
+        return width, height, error, 0, [], [], [], []
+    values = list(image.tobytes())
+    scan_values, masked = _mask_ocr_regions(values, width, height, ocr_lines)
+    horizontal, vertical = _dark_runs(scan_values, width, height)
+    lines = [_segment_value(item, width, height, index) for index, item in enumerate(horizontal + vertical)]
+    contours = _detect_contours(values, width, height)
+    boxes = _detect_boxes(lines)
+    arrows = _detect_arrows(scan_values, width, height, lines)
+    return width, height, None, masked, lines, contours, boxes, arrows
+
+
 def _raster_graph(
     deck: DeckIR,
     slide_id: str,
     asset: dict[str, Any],
     image_data: bytes | None,
     ocr_record: dict[str, Any] | None,
+    *,
+    detections: tuple[Any, ...] | None = None,
 ) -> list[dict[str, Any]]:
     asset_id = asset["id"]
     object_item = next((item for item in _slide_objects(deck, slide_id) if item.get("asset_id") == asset_id), None)
@@ -838,9 +857,11 @@ def _raster_graph(
     display_style = object_item.get("style") if object_item and isinstance(object_item.get("style"), dict) else {}
     ocr_value = ocr_record.get("value") if ocr_record and isinstance(ocr_record.get("value"), dict) else {}
     ocr_lines = [item for item in ocr_value.get("lines", []) if isinstance(item, dict)]
-    image, width, height, load_error = _load_raster(image_data or b"") if image_data is not None else (None, 0, 0, "image asset is unavailable")
+    width, height, load_error, masked_pixel_count, line_values, contour_candidates, box_candidates, arrow_candidates = (
+        detections if detections is not None else _raster_pixels(image_data, ocr_lines)
+    )
     detection_refs: list[dict[str, Any]] = []
-    if image is None:
+    if load_error is not None:
         line_record = _append_diagram_record(
             deck,
             record_id=f"diagram-raster-lines-{slide_id}-{asset_id}",
@@ -890,10 +911,6 @@ def _raster_graph(
         }
         return [_append_diagram_record(deck, record_id=f"diagram-raster-{slide_id}-{asset_id}", slide_id=slide_id, object_id=object_id, bbox=object_bbox or (0.0, 0.0, 1.0, 1.0), value=graph, method="raster_diagram", status="failed", confidence=None)]
 
-    values = list(image.getdata())
-    scan_values, masked_pixel_count = _mask_ocr_regions(values, width, height, ocr_lines)
-    horizontal, vertical = _dark_runs(scan_values, width, height)
-    line_values = [_segment_value(item, width, height, index) for index, item in enumerate(horizontal + vertical)]
     line_status = "partial" if line_values else "unverified"
     line_record = _append_diagram_record(
         deck,
@@ -907,7 +924,6 @@ def _raster_graph(
         confidence=0.5 if line_values else None,
     )
     detection_refs.append(_evidence_ref(line_record, "raster_line_detection"))
-    contour_candidates = _detect_contours(values, width, height)
     contour_record = _append_diagram_record(
         deck,
         record_id=f"diagram-raster-contours-{slide_id}-{asset_id}",
@@ -926,7 +942,6 @@ def _raster_graph(
         confidence=0.5 if contour_candidates else None,
     )
     detection_refs.append(_evidence_ref(contour_record, "raster_contour_detection"))
-    box_candidates = _detect_boxes(line_values)
     box_record = _append_diagram_record(
         deck,
         record_id=f"diagram-raster-boxes-{slide_id}-{asset_id}",
@@ -939,7 +954,6 @@ def _raster_graph(
         confidence=0.5 if box_candidates else None,
     )
     detection_refs.append(_evidence_ref(box_record, "raster_box_detection"))
-    arrow_candidates = _detect_arrows(scan_values, width, height, line_values)
     arrow_record = _append_diagram_record(
         deck,
         record_id=f"diagram-raster-arrows-{slide_id}-{asset_id}",
@@ -1107,6 +1121,19 @@ def reconstruct_raster_diagrams(
     """
     if report.canonical is None:
         return []
+    automatic_assets = asset_ids is None
+    noise_ids = {
+        item.get("object_id") for item in report.canonical.rendered_evidence
+        if item.get("value", {}).get("type") == "image_role_candidate"
+        and item.get("value", {}).get("image_role") in {"logo", "decorative_image", "decorative", "template"}
+    }
+    if asset_ids is None and noise_ids:
+        asset_ids = sorted({
+            item["asset_id"] for item in report.canonical.objects
+            if item.get("type") == "image" and item.get("asset_id") and item.get("id") not in noise_ids
+        })
+        if not asset_ids:
+            return []
     if run_ocr_stage and not skip_ocr:
         run_ocr(
             report,
@@ -1117,6 +1144,7 @@ def reconstruct_raster_diagrams(
             cache_dir=ocr_cache_dir,
             min_dimension=min_dimension,
             skip=skip_ocr,
+            reuse_existing=True,
         )
     allowed_slides = {f"slide-{number:02d}" for number in slides} if slides else None
     wanted_assets = set(asset_ids or [])
@@ -1126,6 +1154,7 @@ def reconstruct_raster_diagrams(
         if item.get("type") == "image"
         and (allowed_slides is None or item.get("slide_id") in allowed_slides)
         and (not wanted_assets or item.get("asset_id") in wanted_assets)
+        and (not automatic_assets or item.get("id") not in noise_ids)
         and item.get("asset_id")
     ]
     first_instance: dict[tuple[str, str], dict[str, Any]] = {}
@@ -1139,39 +1168,30 @@ def reconstruct_raster_diagrams(
         if asset_id:
             ocr_by_asset[asset_id] = item
     results: list[dict[str, Any]] = []
-    convenience = report.convenience if isinstance(report.convenience, dict) else {}
-    archive = None
-    if convenience.get("adapter") != "pdf":
-        try:
-            archive = zipfile.ZipFile(Path(source).expanduser().resolve())
-        except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-            report.warnings.append(f"Raster diagram stage could not open source package: {exc}")
-            return results
-    try:
-        for (slide_id, asset_id), instance in sorted(first_instance.items()):
-            asset = assets.get(asset_id)
-            if asset is None:
-                continue
-            try:
-                if archive is not None:
-                    image_data = archive.read(asset["part"])
-                else:
-                    image_data = report.asset_bytes_by_id.get(asset_id)
-            except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError, EOFError, ValueError):
-                image_data = None
-            raster_records = _raster_graph(report.canonical, slide_id, asset, image_data, ocr_by_asset.get(asset_id))
-            results.extend(raster_records)
-            slide_record = next((item for item in report.canonical.slides if item.get("id") == slide_id), None)
-            if slide_record is not None and raster_records:
-                graph = raster_records[0].get("value", {})
-                if graph.get("flow_present") is True:
-                    slide_record["flow_present"] = True
-                    slide_record["flow_presence_basis"] = graph.get("flow_presence_basis", "raster_edge_candidate")
-                    if graph.get("diagram_flow_direction") != "unknown":
-                        slide_record["diagram_flow_direction"] = graph["diagram_flow_direction"]
-    finally:
-        if archive is not None:
-            archive.close()
+    detection_cache = {}
+    slides_by_id = {item["id"]: item for item in report.canonical.slides}
+    for slide_id, asset_id in sorted(first_instance):
+        asset = assets.get(asset_id)
+        if asset is None:
+            continue
+        image_data, _ = report.analysis_image(asset)
+        ocr_record = ocr_by_asset.get(asset_id)
+        ocr_lines = [line for line in (ocr_record or {}).get("value", {}).get("lines", []) if isinstance(line, dict)]
+        key = (image_data, tuple(_box(line.get("bbox")) for line in ocr_lines))
+        if key not in detection_cache:
+            detection_cache[key] = _raster_pixels(image_data, ocr_lines)
+        raster_records = _raster_graph(
+            report.canonical, slide_id, asset, image_data, ocr_record, detections=detection_cache[key],
+        )
+        results.extend(raster_records)
+        slide_record = slides_by_id.get(slide_id)
+        if slide_record is not None and raster_records:
+            graph = raster_records[0].get("value", {})
+            if graph.get("flow_present") is True:
+                slide_record["flow_present"] = True
+                slide_record["flow_presence_basis"] = graph.get("flow_presence_basis", "raster_edge_candidate")
+                if graph.get("diagram_flow_direction") != "unknown":
+                    slide_record["diagram_flow_direction"] = graph["diagram_flow_direction"]
     return results
 
 

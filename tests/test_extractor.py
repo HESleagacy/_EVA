@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import sys
 import zipfile
 
 import pytest
@@ -544,8 +545,8 @@ def test_raster_diagram_missing_ocr_remains_unverified(tmp_path: Path) -> None:
 
 def test_raster_candidate_edges_require_two_endpoints_and_stay_unverified(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeImage:
-        def getdata(self) -> list[int]:
-            return [255] * 100
+        def tobytes(self) -> bytes:
+            return b"\xff" * 100
 
     monkeypatch.setattr(diagrams, "_load_raster", lambda data: (FakeImage(), 10, 10, None))
     monkeypatch.setattr(
@@ -1143,7 +1144,10 @@ def test_native_only_mode_and_render_failure_are_non_fatal(tmp_path: Path) -> No
     assert report.to_dict()["slides"][0]["visual_evidence_visibility"]["rendered"] == "failed"
 
 
-def test_render_success_records_valid_deckir_evidence(tmp_path: Path) -> None:
+def test_render_success_records_valid_deckir_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+    import shutil
+
     source = tmp_path / "render-success.pptx"
     _feature_package(source)
     renderer_root = tmp_path / "renderer"
@@ -1163,6 +1167,17 @@ def test_render_success_records_valid_deckir_evidence(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     fake_bun.chmod(0o755)
+    png = tmp_path / "reference.png"
+    Image.new("RGB", (100, 100), color="white").save(png)
+    fake_raster = tmp_path / "rsvg-convert"
+    fake_raster.write_text(
+        f"#!{sys.executable}\nimport shutil, sys\n"
+        "if '--version' in sys.argv: print('rsvg synthetic')\n"
+        f"else: shutil.copyfile({str(png)!r}, sys.argv[sys.argv.index('--output')+1])\n",
+    )
+    fake_raster.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    assert shutil.which("rsvg-convert") == str(fake_raster)
 
     report = extract_pptx(source)
     evidence = render_selected_slides(
@@ -1172,11 +1187,15 @@ def test_render_success_records_valid_deckir_evidence(tmp_path: Path) -> None:
         [1],
         renderer_root=renderer_root,
         bun_command=str(fake_bun),
+        rasterize=True,
+        cache_dir=tmp_path / "render-cache",
     )
     canonical = report.to_dict()
 
     rendered_slide = next(item for item in evidence if item["value"].get("type") == "rendered_slide")
     assert rendered_slide["status"] == "verified"
+    assert rendered_slide["value"]["analysis_image"] == "rendered/slide-01.png"
+    assert (tmp_path / "evidence" / "rendered" / "slide-01.png").read_bytes() == png.read_bytes()
     assert rendered_slide["source"]["layer"] == "rendered_cv"
     assert canonical["slides"][0]["visual_evidence_visibility"]["rendered"] == "verified"
     assert any(item["value"].get("type") == "native_rendered_geometry_verification" for item in canonical["rendered_evidence"])
@@ -1675,3 +1694,89 @@ def test_load_dotenv_reads_local_values_without_overriding_environment(tmp_path:
     dotenv.write_text("GEMINI_API_KEY=should-not-win\n", encoding="utf-8")
     assert load_dotenv(dotenv) == dotenv.resolve()
     assert os.environ["GEMINI_API_KEY"] == "from-file"
+def test_pptx_part_budget_applies_before_extraction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "bounded.pptx"
+    _feature_package(path)
+    monkeypatch.setattr("pptx_forensics.extractor.MAX_PPTX_PART_BYTES", 256)
+    with pytest.raises(ExtractionError, match="expanded archive size budget"):
+        extract_pptx(path)
+
+
+def test_compact_batch_overlap_metrics_match_detailed_extraction(tmp_path: Path) -> None:
+    pytest.importorskip("pptx")
+    from pptx import Presentation
+    from pptx.util import Inches
+    from pptx_forensics.visual import MAX_OVERLAP_DETAILS
+
+    p = Presentation()
+    slide = p.slides.add_slide(p.slide_layouts[6])
+    for i in range(30):
+        box = slide.shapes.add_textbox(Inches(i / 50 + 1), Inches(1), Inches(2), Inches(1))
+        box.text = f"Shape {i}"
+    source = tmp_path / "overlap.pptx"
+    p.save(source)
+    detailed = extract_pptx(source)
+    compact = extract_pptx(source, include_diagnostics=False)
+    full = detailed.to_evaluator_dict()["slides"][0]["metrics"]
+    fast = compact.to_evaluator_dict()["slides"][0]["metrics"]
+    assert full == fast
+    assert sum(fact["value"]["type"] == "object_overlap" for fact in detailed.canonical.rendered_evidence) == MAX_OVERLAP_DETAILS
+    assert not any(fact["value"]["type"] == "object_overlap" for fact in compact.canonical.rendered_evidence)
+
+
+def test_raster_pixel_work_is_reused_for_asset_on_multiple_slides(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+    pytest.importorskip("pptx")
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    image_path = tmp_path / "diagram-example.png"
+    Image.new("RGB", (200, 100), "white").save(image_path)
+    p = Presentation()
+    for x in (1, 2, 3):
+        s = p.slides.add_slide(p.slide_layouts[6])
+        s.shapes.add_picture(str(image_path), Inches(x), Inches(1), width=Inches(4))
+    source = tmp_path / "shared.pptx"
+    p.save(source)
+    report = extract_pptx(source)
+    calls = []
+    original = diagrams._raster_pixels
+
+    def counted(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(diagrams, "_raster_pixels", counted)
+    records = reconstruct_raster_diagrams(report, source, asset_ids=[report.canonical.assets[0]["id"]], run_ocr_stage=False)
+    assert len(calls) == 1
+    assert [record["slide_id"] for record in records] == ["slide-01", "slide-02", "slide-03"]
+    assert len({tuple(record["value"]["display_bbox"]) for record in records}) == 3
+
+
+def test_vision_circuit_breaker_bounds_parallel_requests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pptx_forensics.vision import GeminiVisionAdapter, VisionRequestError
+    pytest.importorskip("pptx")
+    from pptx import Presentation
+
+    p = Presentation()
+    rendered = {}
+    for i in range(1, 9):
+        p.slides.add_slide(p.slide_layouts[6])
+        rendered[f"slide-{i:02d}"] = b"mock-render"
+    source = tmp_path / "circuit.pptx"
+    p.save(source)
+    report = extract_pptx(source)
+    calls = []
+
+    def unavailable(*args):
+        calls.append(1)
+        raise VisionRequestError("Gemini HTTP 429")
+
+    monkeypatch.setattr(GeminiVisionAdapter, "analyze", unavailable)
+    records = run_selective_vision(
+        report, source, slides=list(range(1, 9)), rendered_images=rendered, run_ocr_stage=False,
+        adapter=GeminiVisionAdapter(api_key="test"), cache_dir=tmp_path / "vision",
+        max_concurrency=2, circuit_breaker_failures=2, retries=1, retry_backoff=0,
+    )
+    assert len(calls) == 4
+    assert sum(item["value"]["error"] == "vision circuit breaker is open" for item in records) == 6

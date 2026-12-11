@@ -1,0 +1,56 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.10", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y poppler-utils tesseract-ocr librsvg2-bin
+          python -m pip install build
+          python -m build --wheel
+          wheel=$(find dist -name '*.whl' -print)
+          python -m pip install "${wheel}[pptx,ocr,test]"
+      - name: Test source and installed wheel
+        run: |
+          python -m pytest -q -rs
+          cd "$RUNNER_TEMP"
+          python -I -c 'from pptx_forensics.render import RUNNER; assert RUNNER.is_file()'
+          pptx-forensics --help
+          evaluate-deck --help
+          review-submissions --help
+          scrape-problem --help
+      - uses: oven-sh/setup-bun@v2
+        if: matrix.python == '3.12'
+        with:
+          bun-version: 1.3.14
+      - name: Verify installed PPTX rendering
+        if: matrix.python == '3.12'
+        run: |
+          export AUROCHS_ROOT="$RUNNER_TEMP/aurochs"
+          bash scripts/fetch_aurochs_renderer.sh
+          cd "$RUNNER_TEMP"
+          python -I "$GITHUB_WORKSPACE/scripts/smoke_renderer.py"
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t eva-test .
+      - run: docker run --rm eva-test
+      - run: docker run --rm --network none -w /opt/application eva-test python -m pytest -q -rs

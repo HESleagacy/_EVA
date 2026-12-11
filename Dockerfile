@@ -13,6 +13,7 @@ RUN apt-get update \
         ca-certificates \
         curl \
         libreoffice-impress \
+        librsvg2-bin \
         poppler-utils \
         tesseract-ocr \
         wget \
@@ -31,4 +32,4 @@ RUN addgroup --system --gid 1000 app \
 USER app
 WORKDIR /workspace
 
-CMD ["review-submissions"]
+CMD ["review-submissions", "--help"]

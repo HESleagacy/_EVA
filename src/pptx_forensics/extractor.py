@@ -7,7 +7,7 @@ PresentationML is still retained and visible in the report.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import asdict
 import hashlib
 import importlib.metadata
@@ -24,6 +24,10 @@ from defusedxml import ElementTree as SafeET
 
 from .geometry import IDENTITY, child_transform_matrix, geometry_for_object
 from .diagrams import add_native_diagram_evidence
+from .limits import (
+    MAX_DECK_OBJECTS, MAX_DOCUMENT_BYTES, MAX_EXPANDED_PPTX_BYTES, MAX_OBJECTS_PER_SLIDE,
+    MAX_PPTX_MEMBERS, MAX_PPTX_PART_BYTES, MAX_SLIDES,
+)
 from .models import (
     DECKIR_SCHEMA,
     DECKIR_SCHEMA_VERSION,
@@ -460,12 +464,6 @@ def _slide_dimensions(root: Any | None) -> tuple[float, float]:
     return 9_144_000.0, 6_858_000.0
 
 
-def _xml_path(parent_path: str, element: Any, siblings: list[Any]) -> str:
-    local = _local_name(element.tag)
-    same_name = [item for item in siblings if _local_name(item.tag) == local]
-    return f"{parent_path}/{local}[{same_name.index(element) + 1}]"
-
-
 def _shape_id_element(element: Any) -> Any | None:
     return _first_descendant(element, "cNvPr")
 
@@ -630,10 +628,14 @@ def _slide_objects(
     ) -> None:
         nonlocal ordinal
         ancestor_chain = transform_chain or []
-        children = list(container)
-        for child in children:
+        if container_path.count("/") > 64:
+            raise ExtractionError(f"Slide {part} exceeds the shape nesting limit")
+        positions: Counter[str] = Counter()
+        for child in container:
             kind = _object_type(child)
-            child_path = _xml_path(container_path, child, children)
+            local = _local_name(child.tag)
+            positions[local] += 1
+            child_path = f"{container_path}/{local}[{positions[local]}]"
             if kind is None:
                 local = _local_name(child.tag)
                 if local == "AlternateContent" and _namespace(child.tag) in MARKUP_COMPATIBILITY_NAMESPACES:
@@ -666,6 +668,8 @@ def _slide_objects(
                     visit(child, child_path, parent_id, parent_matrix, ancestor_chain)
                 continue
             ordinal += 1
+            if ordinal > MAX_OBJECTS_PER_SLIDE:
+                raise ExtractionError(f"Slide {part} exceeds the {MAX_OBJECTS_PER_SLIDE}-object limit")
             object_id = f"{slide_id}-shape-{ordinal:02d}"
             placeholder_fallback = _placeholder_geometry(child, layout_root)
             if placeholder_fallback is None:
@@ -679,10 +683,8 @@ def _slide_objects(
                 placeholder_fallback,
             )
             shape_id = _shape_id_element(child)
-            object_relationships = [
-                relation_ids.get(value, f"{part}:{value}")
-                for value in _object_relationship_ids(child)
-            ]
+            relationship_ids = _object_relationship_ids(child)
+            object_relationships = [relation_ids.get(value, f"{part}:{value}") for value in relationship_ids]
             object_record: dict[str, Any] = {
                 "id": object_id,
                 "slide_id": slide_id,
@@ -718,7 +720,7 @@ def _slide_objects(
             if shape_id is not None:
                 object_record["native_id"] = shape_id.get("id")
                 object_record["name"] = shape_id.get("name", "")
-            for relationship_id in _object_relationship_ids(child):
+            for relationship_id in relationship_ids:
                 relation = relation_map.get(relationship_id)
                 if relation and relation.resolved_target in asset_ids:
                     object_record["asset_id"] = asset_ids[relation.resolved_target]
@@ -834,6 +836,8 @@ def extract_pptx(
     *,
     include_visual_evidence: bool = True,
     include_native_diagrams: bool = True,
+    include_diagnostics: bool = True,
+    include_convenience: bool = True,
 ) -> ExtractionReport:
     """Extract a PPTX without discarding unsupported OOXML.
 
@@ -844,7 +848,12 @@ def extract_pptx(
     if not source_path.is_file():
         raise ExtractionError(f"PPTX file does not exist: {source_path}")
     try:
-        source_bytes = source_path.read_bytes()
+        if source_path.stat().st_size > MAX_DOCUMENT_BYTES:
+            raise ExtractionError(f"PPTX exceeds the {MAX_DOCUMENT_BYTES}-byte input limit")
+        with source_path.open("rb") as stream:
+            source_bytes = stream.read(MAX_DOCUMENT_BYTES + 1)
+        if len(source_bytes) > MAX_DOCUMENT_BYTES:
+            raise ExtractionError(f"PPTX exceeds the {MAX_DOCUMENT_BYTES}-byte input limit")
     except OSError as exc:
         raise ExtractionError(f"Could not read PPTX file: {source_path}: {exc}") from exc
     warnings: list[str] = []
@@ -858,6 +867,10 @@ def extract_pptx(
             infos = archive.infolist()
         except Exception as exc:
             raise ExtractionError(f"Could not inspect PPTX ZIP package: {exc}") from exc
+        if len(infos) > MAX_PPTX_MEMBERS:
+            raise ExtractionError(f"PPTX exceeds the {MAX_PPTX_MEMBERS}-member limit")
+        if any(info.file_size > MAX_PPTX_PART_BYTES for info in infos) or sum(info.file_size for info in infos) > MAX_EXPANDED_PPTX_BYTES:
+            raise ExtractionError("PPTX exceeds its expanded archive size budget")
         names_to_bytes: dict[str, bytes] = {}
         info_by_name: dict[str, zipfile.ZipInfo] = {}
         for info in infos:
@@ -868,7 +881,11 @@ def extract_pptx(
             if name in names_to_bytes:
                 raise ExtractionError(f"Duplicate ZIP member: {name}")
             try:
-                names_to_bytes[name] = archive.read(info)
+                with archive.open(info) as stream:
+                    raw = stream.read(info.file_size + 1)
+                if len(raw) != info.file_size:
+                    raise ExtractionError(f"Package part size did not match its ZIP metadata: {name}")
+                names_to_bytes[name] = raw
                 info_by_name[name] = info
             except Exception as exc:
                 raise ExtractionError(f"Could not read package part {name}: {exc}") from exc
@@ -955,6 +972,8 @@ def extract_pptx(
         slides_from_relationships = discovered_slides
     elif any(name not in seen_slides for name in discovered_slides):
         warnings.append("Unlisted conventional slide parts were retained as package evidence")
+    if len(slides_from_relationships) > MAX_SLIDES:
+        raise ExtractionError(f"PPTX exceeds the {MAX_SLIDES}-slide limit")
 
     slides: list[SlideRecord] = []
     canonical_slides: list[dict[str, Any]] = []
@@ -1019,6 +1038,8 @@ def extract_pptx(
             theme_root,
         )
         canonical_objects.extend(slide_objects)
+        if len(canonical_objects) > MAX_DECK_OBJECTS:
+            raise ExtractionError(f"PPTX exceeds the {MAX_DECK_OBJECTS}-object limit")
         native_ids: set[str] = set()
         for item in slide_objects:
             native_id = item.get("native_id")
@@ -1097,6 +1118,8 @@ def extract_pptx(
         }
         for item in asset_parts
     ]
+    source_hash = _sha256(source_bytes)
+    dependencies = _dependency_versions()
     canonical = DeckIR(
         deck={
             "id": "deck",
@@ -1104,7 +1127,7 @@ def extract_pptx(
             "schema_version": DECKIR_SCHEMA_VERSION,
             "name": source_path.name,
             "source": source_path.name,
-            "source_sha256": _sha256(source_bytes),
+            "source_sha256": source_hash,
             "slide_count": len(canonical_slides),
             "slide_size_emu": [slide_width, slide_height],
             "slide_aspect_ratio": round(slide_width / slide_height, 12) if slide_height else None,
@@ -1122,7 +1145,7 @@ def extract_pptx(
             "schema": DECKIR_SCHEMA,
             "schema_version": DECKIR_SCHEMA_VERSION,
             "parser_version": VERSION,
-            "dependencies": _dependency_versions(),
+            "dependencies": dependencies,
             "source_name": source_path.name,
             "package_parts": [asdict(item) for item in part_records],
             "authority": {
@@ -1134,24 +1157,25 @@ def extract_pptx(
         },
     )
     if include_visual_evidence:
-        add_native_visual_evidence(canonical, names_to_bytes)
+        add_native_visual_evidence(canonical, names_to_bytes, include_diagnostics=include_diagnostics)
     if include_native_diagrams:
         add_native_diagram_evidence(canonical)
     canonical.validate()
 
     report = ExtractionReport(
         source=str(source_path),
-        source_sha256=_sha256(source_bytes),
+        source_sha256=source_hash,
         parser_version=VERSION,
-        dependencies=_dependency_versions(),
+        dependencies=dependencies,
         package_parts=part_records,
         relationships=relationships,
         slides=slides,
         media=media,
         comments=_comments(names_to_bytes, warnings),
-        convenience=_python_pptx_summary(source_path),
+        convenience=_python_pptx_summary(source_path) if include_convenience else {},
         warnings=warnings,
         canonical=canonical,
+        asset_bytes_by_id={asset["id"]: names_to_bytes[asset["part"]] for asset in canonical_assets if asset["type"] == "media"},
     )
     if evidence_dir is not None:
         destination = Path(evidence_dir).expanduser().resolve()
@@ -1175,6 +1199,8 @@ def extract_document(
     *,
     include_visual_evidence: bool = True,
     include_native_diagrams: bool = True,
+    include_diagnostics: bool = True,
+    include_convenience: bool = True,
     password: str | None = None,
     problem_statement: Any = None,
 ) -> ExtractionReport:
@@ -1195,6 +1221,7 @@ def extract_document(
             evidence_dir,
             include_visual_evidence=include_visual_evidence,
             include_native_diagrams=include_native_diagrams,
+            include_diagnostics=include_diagnostics,
             password=password,
         )
     elif signature.startswith(b"PK"):
@@ -1203,6 +1230,8 @@ def extract_document(
             evidence_dir,
             include_visual_evidence=include_visual_evidence,
             include_native_diagrams=include_native_diagrams,
+            include_diagnostics=include_diagnostics,
+            include_convenience=include_convenience,
         )
     else:
         raise ExtractionError(f"Unsupported source document format: {source_path}")

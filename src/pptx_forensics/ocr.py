@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from functools import lru_cache
 from io import BytesIO
 import hashlib
 import json
@@ -11,13 +12,16 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import tempfile
+from time import monotonic
 from typing import Any, Protocol, Sequence
-import zipfile
 
+from .cache import atomic_write
+from .limits import MAX_IMAGE_PIXELS, MAX_RENDER_BYTES
 from .models import ExtractionReport
 
 OCR_SCHEMA_VERSION = "ocr-v2"
+MAX_OCR_TARGETS = 64
+OCR_STAGE_SECONDS = 45
 
 
 def _evidence_status(status: str) -> str:
@@ -109,11 +113,22 @@ def _image_size(image: bytes) -> tuple[int, int]:
         from PIL import Image
 
         with Image.open(BytesIO(image)) as opened:
+            if opened.width * opened.height > MAX_IMAGE_PIXELS:
+                raise ValueError("image exceeds the OCR pixel budget")
             return opened.size
     except ImportError as exc:
         raise RuntimeError("Pillow is not installed") from exc
     except Exception as exc:
         raise RuntimeError(f"image decode failed: {exc}") from exc
+
+
+@lru_cache(maxsize=8)
+def _tesseract_version(executable: str, modified_ns: int) -> str:
+    try:
+        result = subprocess.run([executable, "--version"], capture_output=True, text=True, check=True, timeout=5.0)
+        return result.stdout.splitlines()[0].strip() if result.stdout else "unknown"
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
 
 
 class TesseractOcrAdapter:
@@ -138,9 +153,8 @@ class TesseractOcrAdapter:
         if not self.executable:
             return "unavailable"
         try:
-            result = subprocess.run([self.executable, "--version"], capture_output=True, text=True, check=True, timeout=10.0)
-            return result.stdout.splitlines()[0].strip() if result.stdout else "unknown"
-        except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return _tesseract_version(self.executable, Path(self.executable).stat().st_mtime_ns)
+        except OSError:
             return "unknown"
 
     def recognize(self, image: bytes, content_type: str) -> OcrResult:
@@ -151,33 +165,22 @@ class TesseractOcrAdapter:
         if not self.executable:
             return OcrResult("ocr_unavailable", "", [], [], width, height, None, "tesseract is not installed")
 
-        raw_ext = content_type.split("/", 1)[-1].lower().replace("jpeg", "jpg")
-        suffix = f".{raw_ext}" if raw_ext in {"jpg", "png", "webp", "tiff", "gif", "bmp"} else ".png"
         env = dict(os.environ, OMP_THREAD_LIMIT="1")
         try:
-            with tempfile.NamedTemporaryFile(suffix=suffix) as image_file:
-                image_file.write(image)
-                image_file.flush()
-                result = subprocess.run(
-                    [self.executable, image_file.name, "stdout", "--psm", str(self.psm), "-l", self.language, "tsv"],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=self.timeout,
-                    env=env,
-                    check=False,
-                )
+            result = subprocess.run(
+                [self.executable, "stdin", "stdout", "--psm", str(self.psm), "-l", self.language, "tsv"],
+                input=image, capture_output=True, timeout=self.timeout, env=env, check=False,
+            )
         except subprocess.TimeoutExpired:
             return OcrResult("ocr_failed", "", [], [], width, height, None, f"tesseract timed out after {self.timeout}s")
         except OSError as exc:
             return OcrResult("ocr_failed", "", [], [], width, height, None, str(exc))
         if result.returncode != 0:
-            return OcrResult("ocr_failed", "", [], [], width, height, None, result.stderr.strip() or "tesseract failed")
+            return OcrResult("ocr_failed", "", [], [], width, height, None, result.stderr.decode("utf-8", "replace").strip() or "tesseract failed")
 
         words: list[dict[str, Any]] = []
         line_words: dict[tuple[str, str, str, str], list[dict[str, Any]]] = {}
-        rows = result.stdout.splitlines()
+        rows = result.stdout.decode("utf-8", "replace").splitlines()
         for row in rows[1:]:
             columns = row.split("\t")
             if len(columns) < 12 or columns[0] != "5":
@@ -249,7 +252,7 @@ def _cache_path(cache_root: Path, key: str) -> Path:
     return cache_root / f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.json"
 
 
-def _asset_candidates(report: ExtractionReport, slides: Sequence[int] | None, min_dimension: int) -> list[dict[str, Any]]:
+def _asset_candidates(report: ExtractionReport, slides: Sequence[int] | None) -> list[dict[str, Any]]:
     if report.canonical is None:
         return []
     allowed_slides = {f"slide-{number:02d}" for number in slides} if slides else None
@@ -270,9 +273,25 @@ def _asset_candidates(report: ExtractionReport, slides: Sequence[int] | None, mi
     return candidates
 
 
-def _pdf_asset_source(report: ExtractionReport) -> bool:
-    convenience = report.convenience if isinstance(report.convenience, dict) else {}
-    return convenience.get("adapter") == "pdf"
+def _recognize_cached(
+    report: ExtractionReport, engine: OcrAdapter, image: bytes, content_type: str, digest: str, root: Path,
+) -> tuple[OcrResult, bool, str]:
+    key = _cache_key(digest, engine)
+    cached = _cache_path(root, key)
+    try:
+        return _checked_result(OcrResult(**json.loads(cached.read_text(encoding="utf-8")))), True, key
+    except (OSError, TypeError, ValueError, UnicodeError, RecursionError):
+        pass
+    try:
+        result = _checked_result(engine.recognize(image, content_type))
+    except Exception as exc:
+        return OcrResult("ocr_failed", "", [], [], None, None, None, str(exc)), False, key
+    if result.status == "ok":
+        try:
+            atomic_write(cached, json.dumps(asdict(result), separators=(",", ":"), allow_nan=False).encode("utf-8"))
+        except (OSError, TypeError, ValueError) as exc:
+            report.warnings.append(f"OCR cache write failed: {exc}")
+    return result, False, key
 
 
 def run_ocr(
@@ -285,6 +304,7 @@ def run_ocr(
     cache_dir: str | Path | None = None,
     min_dimension: int = 256,
     skip: bool = False,
+    reuse_existing: bool = False,
 ) -> list[dict[str, Any]]:
     """OCR displayed image assets only; never rasterize or OCR a full slide."""
     if skip or report.canonical is None:
@@ -306,121 +326,162 @@ def run_ocr(
             return []
     ocr_adapter = adapter or TesseractOcrAdapter()
     wanted = set(asset_ids or [])
-    candidates = _asset_candidates(report, slides, min_dimension)
+    candidates = _asset_candidates(report, slides)
     cache_root = _cache_root(cache_dir)
     try:
         cache_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         report.warnings.append(f"OCR cache is unavailable: {exc}")
-        return []
-    source_path = Path(source).expanduser().resolve()
     evidence: list[dict[str, Any]] = []
-    archive = None
-    if not _pdf_asset_source(report):
-        try:
-            archive = zipfile.ZipFile(source_path)
-        except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-            report.warnings.append(f"OCR stage could not open source package: {exc}")
-            return evidence
-    try:
-        for candidate in candidates:
-            asset = candidate["asset"]
-            if wanted and asset["id"] not in wanted:
-                continue
-            try:
-                if archive is not None:
-                    image = archive.read(asset["part"])
-                elif asset["id"] in report.asset_bytes_by_id:
-                    image = report.asset_bytes_by_id[asset["id"]]
-                else:
-                    raise KeyError(asset["id"])
-            except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError, EOFError, ValueError) as exc:
-                result = OcrResult("ocr_failed", "", [], [], None, None, None, str(exc))
-                cache_hit = False
-                key = _cache_key(asset["sha256"], ocr_adapter)
-            else:
-                if not wanted:
-                    try:
-                        width, height = _image_size(image)
-                    except RuntimeError:
-                        width = height = 0
-                    if max(width, height) < min_dimension:
-                        continue
-                key = _cache_key(asset["sha256"], ocr_adapter)
-                cached = _cache_path(cache_root, key)
-                cache_hit = cached.is_file()
-                if cache_hit:
-                    try:
-                        result = _checked_result(OcrResult(**json.loads(cached.read_text(encoding="utf-8"))))
-                    except (OSError, TypeError, ValueError, UnicodeError, json.JSONDecodeError):
-                        cache_hit = False
-                if not cache_hit:
-                    try:
-                        result = _checked_result(ocr_adapter.recognize(image, asset.get("content_type", "application/octet-stream")))
-                    except Exception as exc:
-                        result = OcrResult("ocr_failed", "", [], [], None, None, None, str(exc))
-                    if result.status == "ok":
-                        try:
-                            cached.write_text(json.dumps(asdict(result), sort_keys=True, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-                        except (OSError, TypeError, ValueError) as exc:
-                            report.warnings.append(f"Could not write OCR cache for {asset['id']}: {exc}")
-
-            try:
-                result = _checked_result(result)
-            except Exception as exc:
-                result = OcrResult("ocr_failed", "", [], [], None, None, None, str(exc))
-            first_object = candidate["objects"][0]
-            evidence_status = _evidence_status(result.status)
-            record = {
-                "id": f"ocr-{asset['id']}",
-                "slide_id": first_object["slide_id"],
-                "object_id": first_object["id"],
-                "bbox": [0.0, 0.0, 1.0, 1.0],
-                "value": {
-                    "status": evidence_status,
-                    "engine_status": result.status,
-                    "asset_id": asset["id"],
-                    "asset_sha256": asset["sha256"],
-                    "coordinate_space": "asset_normalized",
-                    "text": result.text,
-                    "words": result.words,
-                    "lines": result.lines,
-                    "image_size": [result.image_width, result.image_height],
-                    "error": result.error,
-                    "failure_class": result.failure_class or _failure_class(result.status),
-                    "cache_key": key,
-                    "native_text_used": False,
-                },
+    deadline = monotonic() + OCR_STAGE_SECONDS
+    existing = {item["id"]: pos for pos, item in enumerate(report.canonical.ocr_evidence)}
+    slides_by_id = {item["id"]: item for item in report.canonical.slides}
+    noise = {
+        item.get("object_id") for item in report.canonical.rendered_evidence
+        if item.get("value", {}).get("type") == "image_role_candidate"
+        and item.get("value", {}).get("image_role") in {"logo", "decorative_image", "decorative", "template"}
+    }
+    for candidate in candidates:
+        asset = candidate["asset"]
+        objects = candidate["objects"] if wanted else [obj for obj in candidate["objects"] if obj["id"] not in noise]
+        if not objects or (wanted and asset["id"] not in wanted):
+            continue
+        record_id = f"ocr-{asset['id']}"
+        if reuse_existing and record_id in existing:
+            continue
+        if len(evidence) >= MAX_OCR_TARGETS or monotonic() >= deadline:
+            report.warnings.append("asset OCR budget reached; additional images were not assessed")
+            break
+        image, content_type = report.analysis_image(asset)
+        digest = asset.get("sha256")
+        if image and asset["id"] in report.analysis_images_by_id:
+            digest = hashlib.sha256(image).hexdigest()
+        if not image:
+            result = OcrResult("ocr_failed", "", [], [], None, None, None, "image data is unavailable")
+            cache_hit = False
+            key = _cache_key(str(digest), ocr_adapter)
+        else:
+            if not wanted and min_dimension > 0:
+                try:
+                    width, height = _image_size(image)
+                except RuntimeError:
+                    width = height = 0
+                if max(width, height) < min_dimension:
+                    continue
+            result, cache_hit, key = _recognize_cached(report, ocr_adapter, image, content_type, str(digest), cache_root)
+        first_object = objects[0]
+        evidence_status = _evidence_status(result.status)
+        record = {
+            "id": record_id,
+            "slide_id": first_object["slide_id"],
+            "object_id": first_object["id"],
+            "bbox": [0.0, 0.0, 1.0, 1.0],
+            "value": {
                 "status": evidence_status,
-                "confidence": result.confidence,
-                "evidence_refs": [
-                    {"id": first_object["id"], "kind": "native_object"},
-                    {"id": asset["id"], "kind": "native_asset"},
-                ],
-                "source": {
-                    "layer": "ocr",
-                    "engine": ocr_adapter.name,
-                    "engine_version": ocr_adapter.version,
-                    "adapter": ocr_adapter.__class__.__name__,
-                    "cache_hit": cache_hit,
-                    "status": evidence_status,
-                },
-            }
-            existing_index = next(
-                (index for index, item in enumerate(report.canonical.ocr_evidence) if item.get("id") == record["id"]),
-                None,
-            )
-            if existing_index is None:
-                report.canonical.add_evidence("ocr_evidence", record)
-            else:
-                report.canonical.ocr_evidence[existing_index] = record
-            for slide_id in {item.get("slide_id") for item in candidate["objects"] if item.get("slide_id")}:
-                slide_record = next((item for item in report.canonical.slides if item.get("id") == slide_id), None)
-                if slide_record is not None:
-                    visibility = slide_record.setdefault("visual_evidence_visibility", {})
-                    visibility["ocr"] = _merge_stage_status(visibility.get("ocr", "not_requested"), evidence_status)
-            evidence.append(record)
-    finally:
-        if archive is not None:
-            archive.close()
+                "engine_status": result.status,
+                "asset_id": asset["id"],
+                "asset_sha256": asset["sha256"],
+                "analysis_image_sha256": digest,
+                "coordinate_space": "asset_normalized",
+                "text": result.text,
+                "words": result.words,
+                "lines": result.lines,
+                "image_size": [result.image_width, result.image_height],
+                "error": result.error,
+                "failure_class": result.failure_class or _failure_class(result.status),
+                "cache_key": key,
+                "native_text_used": False,
+            },
+            "status": evidence_status,
+            "confidence": result.confidence,
+            "evidence_refs": [
+                {"id": first_object["id"], "kind": "native_object"},
+                {"id": asset["id"], "kind": "native_asset"},
+            ],
+            "source": {
+                "layer": "ocr",
+                "engine": ocr_adapter.name,
+                "engine_version": ocr_adapter.version,
+                "adapter": ocr_adapter.__class__.__name__,
+                "cache_hit": cache_hit,
+                "status": evidence_status,
+            },
+        }
+        existing_index = existing.get(record_id)
+        if existing_index is None:
+            report.canonical.add_evidence("ocr_evidence", record)
+        else:
+            report.canonical.ocr_evidence[existing_index] = record
+        for slide_id in {item["slide_id"] for item in objects}:
+            slide_record = slides_by_id.get(slide_id)
+            if slide_record is not None:
+                visibility = slide_record.setdefault("visual_evidence_visibility", {})
+                visibility["ocr"] = _merge_stage_status(visibility.get("ocr", "not_requested"), evidence_status)
+        evidence.append(record)
     return evidence
+
+
+def run_page_ocr(
+    report: ExtractionReport,
+    rendered_dir: str | Path,
+    *,
+    slides: Sequence[int] | None = None,
+    cache_dir: str | Path | None = None,
+    adapter: OcrAdapter | None = None,
+) -> list[dict[str, Any]]:
+    """OCR rendered PDF pages that have no native text. Preserve native fields."""
+    deck = report.canonical
+    if deck is None or report.convenience.get("adapter") != "pdf":
+        return []
+    root = _cache_root(cache_dir)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        report.warnings.append(f"OCR cache is unavailable: {exc}")
+    engine = adapter or TesseractOcrAdapter()
+    output = []
+    deadline = monotonic() + OCR_STAGE_SECONDS
+    known = {record["id"] for record in deck.ocr_evidence}
+    wanted = set(slides) if slides is not None else None
+    verified = {
+        record["slide_id"] for record in deck.rendered_evidence
+        if record.get("status") == "verified" and record.get("value", {}).get("type") == "rendered_slide"
+    }
+    for slide in deck.slides:
+        if wanted is not None and slide["number"] not in wanted:
+            continue
+        slide_id = slide["id"]
+        record_id = f"ocr-page-{slide_id}"
+        if slide_id not in verified or record_id in known or any(str(text).strip() for text in slide.get("text", [])):
+            continue
+        if len(output) >= MAX_OCR_TARGETS or monotonic() >= deadline:
+            report.warnings.append("page OCR budget reached; additional pages were not assessed")
+            break
+        path = Path(rendered_dir) / f"slide-{slide['number']:02d}.png"
+        try:
+            with path.open("rb") as stream:
+                data = stream.read(MAX_RENDER_BYTES + 1)
+        except OSError as exc:
+            report.warnings.append(f"Page {slide['number']} OCR input could not be read: {exc}")
+            continue
+        if len(data) > MAX_RENDER_BYTES:
+            continue
+        digest = hashlib.sha256(data).hexdigest()
+        result, cache_hit, key = _recognize_cached(report, engine, data, "image/png", digest, root)
+        status = _evidence_status(result.status)
+        record = {
+            "id": record_id, "slide_id": slide_id, "object_id": None, "bbox": [0.0, 0.0, 1.0, 1.0],
+            "value": {
+                "type": "rendered_page_ocr", "status": status, "coordinate_space": "slide_normalized",
+                "analysis_image_sha256": digest, "text": result.text, "words": result.words, "lines": result.lines,
+                "image_size": [result.image_width, result.image_height], "error": result.error, "cache_key": key,
+            },
+            "status": status, "confidence": result.confidence,
+            "evidence_refs": [{"id": f"rendered-slide-{slide['number']:02d}", "kind": "rendered_slide"}],
+            "source": {"layer": "ocr", "engine": engine.name, "engine_version": engine.version, "cache_hit": cache_hit},
+        }
+        deck.add_evidence("ocr_evidence", record)
+        visibility = slide.setdefault("visual_evidence_visibility", {})
+        visibility["ocr"] = _merge_stage_status(visibility.get("ocr", "not_requested"), status)
+        output.append(record)
+    return output

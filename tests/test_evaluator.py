@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from pptx_forensics import (
     DECK_QUALITY_WEIGHT,
     DECK_COMPONENT_POINTS,
@@ -358,12 +360,14 @@ def test_deck_evaluation_aggregates_groups_and_final_score(tmp_path: Path) -> No
 
 
 def test_quality_penalty_is_capped_and_applied_only_to_deck_points(tmp_path: Path) -> None:
+    from PIL import Image
+
     source = tmp_path / "quality-penalty.pptx"
     _feature_package(source)
     report = extract_pptx(source)
     render_dir = tmp_path / "renders"
     render_dir.mkdir()
-    (render_dir / "slide-01.png").write_bytes(b"rendered slide")
+    Image.new("RGB", (24, 16), "white").save(render_dir / "slide-01.png")
 
     class Adapter:
         name = "mock"
@@ -428,7 +432,7 @@ def test_semantic_validation_accepts_unscorable_header_subcriterion_with_support
     assert valid, error
 
 
-def test_missing_evidence_penalizes_component_and_weighted_scores(tmp_path: Path) -> None:
+def test_missing_evidence_is_listed_without_manual_penalty(tmp_path: Path) -> None:
     source = tmp_path / "missing-evidence.pptx"
     _feature_package(source)
     report = extract_pptx(source)
@@ -449,27 +453,11 @@ def test_missing_evidence_penalizes_component_and_weighted_scores(tmp_path: Path
     result = evaluate_deck(report, PROBLEM, semantic_adapter=Adapter(), semantic_cache_dir=tmp_path / "cache")
     alignment = result["scores"]["proposal_strength"]["components"]["problem_statement_alignment"]
 
-    assert alignment["unpenalized_score"] == 80.0
-    assert alignment["missing_evidence_penalty"] == 20.0
-    assert alignment["score"] == 60.0
+    assert alignment["score"] == 80.0
     assert alignment["missing_evidence"] == ["missing integration proof", "missing standards proof"]
-    assert result["missing_evidence_penalty_per_item"] == 10.0
-    assert result["scores"]["proposal_strength"]["missing_evidence_penalty"] > 0
+    assert "missing_evidence_penalty_per_item" not in result
+    assert "missing_evidence_penalty" not in alignment
     assert any(item["category"] == "problem_statement_alignment" for item in result["findings"]["weaknesses"])
-
-    custom = evaluate_deck(
-        report,
-        PROBLEM,
-        semantic_adapter=Adapter(),
-        semantic_cache_dir=tmp_path / "custom-cache",
-        missing_evidence_penalty=5.0,
-    )
-    custom_alignment = custom["scores"]["proposal_strength"]["components"]["problem_statement_alignment"]
-    assert custom["missing_evidence_penalty_per_item"] == 5.0
-    assert custom_alignment["missing_evidence_penalty"] == 10.0
-    assert custom_alignment["score"] == 70.0
-    assert custom["evaluation_fingerprint"] != result["evaluation_fingerprint"]
-
 
 def test_content_visual_and_space_rubric_signals_produce_findings(tmp_path: Path) -> None:
     source = tmp_path / "rubric-signals.pptx"
@@ -571,8 +559,8 @@ def test_semantic_evaluation_is_cacheable_and_mockable(tmp_path: Path) -> None:
     first = evaluate_deck(report, PROBLEM, semantic_adapter=first_adapter, semantic_cache_dir=cache)
 
     class FailingAdapter:
-        name = "failing"
-        version = "failing-1"
+        name = "mock"
+        version = "mock-1"
 
         def analyze(self, prompt: str, images: list[Any], timeout: float) -> dict[str, Any]:
             raise AssertionError("cache should prevent a second request")
@@ -647,12 +635,78 @@ def test_missing_gemini_key_does_not_guess_semantic_scores(tmp_path: Path, monke
     report = extract_pptx(source)
     monkeypatch.setenv("GEMINI_API_KEY", "")
 
-    result = evaluate_deck(report, PROBLEM, semantic_cache_dir=tmp_path / "cache")
+    result = evaluate_deck(report, PROBLEM, semantic_cache_dir=tmp_path / "cache", enable_semantic=True)
 
     assert result["semantic"]["status"] == "unavailable"
     assert result["semantic"]["error"] == "GEMINI_API_KEY is not configured"
     assert result["scores"]["proposal_strength"]["score"] is None
     assert result["final_score"] is None
+
+
+@pytest.mark.parametrize("bad_ids", [None, ["r1"], ["r1", "other"], ["r1", "r2", "extra"]])
+def test_semantic_rejects_missing_or_wrong_alignment_ids(tmp_path: Path, bad_ids: list[str] | None) -> None:
+    source = tmp_path / "requirements.pptx"
+    _feature_package(source)
+
+    class Adapter:
+        name = "mock"
+        version = "mock-1"
+
+        def analyze(self, prompt, images, timeout):
+            response = _semantic_response()
+            alignment = response["scores"]["problem_statement_alignment"]
+            sample = alignment.pop("subcriteria")[0]
+            alignment["score"] = 95
+            if bad_ids is not None:
+                alignment["requirement_scores"] = [{**sample, "id": key} for key in bad_ids]
+            return response
+
+    result = evaluate_deck(extract_pptx(source), PROBLEM, semantic_adapter=Adapter(), semantic_cache_dir=tmp_path / "cache")
+    assert result["final_score"] is None
+    assert "exactly the configured requirement IDs" in result["semantic"]["error"]
+    assert list((tmp_path / "cache").glob("*.json")) == []
+
+
+def test_semantic_cache_failure_preserves_valid_score(tmp_path: Path) -> None:
+    source = tmp_path / "cache-fail.pptx"
+    _feature_package(source)
+    blocked_cache = tmp_path / "not-a-directory"
+    blocked_cache.write_text("local file")
+
+    class Adapter:
+        name = "mock"
+        version = "mock-1"
+
+        def analyze(self, prompt, images, timeout):
+            return _semantic_response()
+
+    result = evaluate_deck(extract_pptx(source), PROBLEM, semantic_adapter=Adapter(), semantic_cache_dir=blocked_cache)
+    assert result["final_score"] is not None
+    assert "cache write failed" in result["semantic"]["cache_warning"]
+
+
+def test_semantic_images_are_limited_to_authorized_renders(tmp_path: Path) -> None:
+    from PIL import Image
+    from pptx_forensics.deck_evaluation import _rendered_images
+    from pptx_forensics.evaluator import EvaluatorIR
+
+    outside = tmp_path / "personal.png"
+    Image.new("RGB", (20, 10)).save(outside)
+    root = tmp_path / "renders"
+    root.mkdir()
+    (root / "slide-01.png").symlink_to(outside)
+    ir = EvaluatorIR({}, [{"slide_number": 1, "rendered_slide_image": {"path": str(outside)}}])
+    assert _rendered_images(ir, root) == []
+    (root / "slide-01.png").unlink()
+    Image.new("RGB", (30, 20)).save(root / "slide-01.png")
+    assert [image.label for image in _rendered_images(ir, root)] == ["slide:1"]
+
+
+def test_requirement_weight_normalization_avoids_overflow() -> None:
+    problem = validate_problem_statement({
+        **PROBLEM, "requirements": [{**item, "weight": 1e308} for item in PROBLEM["requirements"]],
+    })
+    assert [item["weight"] for item in problem.requirements] == [0.5, 0.5]
 
 
 def test_evaluate_deck_cli_loads_canonical_deckir(capsys: Any, tmp_path: Path) -> None:
@@ -665,6 +719,6 @@ def test_evaluate_deck_cli_loads_canonical_deckir(capsys: Any, tmp_path: Path) -
     assert evaluate_cli_main(["--deck-ir", str(deck_path), "--deck-only"]) == 0
     output = json.loads(capsys.readouterr().out)
 
-    assert output["schema_version"] == "deck-evaluation-2.0"
+    assert output["schema_version"] == "deck-evaluation-3.0"
     assert output["scores"]["deck_quality"]["score"] is not None
     assert output["scores"]["proposal_strength"]["score"] is None

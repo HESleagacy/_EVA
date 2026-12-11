@@ -4,14 +4,14 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pptx-forensics"
-version = "0.1.0"
+version = "0.2.0"
 description = "Forensic, native extraction of PowerPoint PPTX and PDF files"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "defusedxml>=0.7.1",
     "lxml>=4.9",
-    "pypdf>=5,<7",
+    "pypdf>=6.21.4,<7",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +27,9 @@ scrape-problem = "pptx_forensics.problem_cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pptx_forensics = ["_renderers/*.ts"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

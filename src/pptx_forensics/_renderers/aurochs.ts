@@ -1,5 +1,5 @@
 /**
- * Minimal Aurochs bridge used by pptx-forensics.
+ * Packaged Aurochs bridge used by pptx-forensics.
  *
  * It intentionally imports only the PPTX loader and SVG renderer. Aurochs is
  * kept outside the Python package and is invoked as an optional sidecar.

@@ -23,6 +23,8 @@ ALIGNMENT_TOLERANCE = 0.005
 ALIGNMENT_MISMATCH_TOLERANCE = 0.05
 GEOMETRY_MISMATCH_TOLERANCE = 0.005
 MAX_WHITESPACE_REGIONS = 64
+MAX_OVERLAP_DETAILS = 256
+MAX_ALIGNMENT_MISMATCH_DETAILS = 256
 
 _NUMBER = r"[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?"
 _SVG_NUMBER = re.compile(_NUMBER)
@@ -721,6 +723,7 @@ def _slide_native_facts(
     slide_aspect_ratio: float = 1.0,
     exclusion_reasons: Mapping[str, list[str]] | None = None,
     image_occurrences: Mapping[str, list[dict[str, Any]]] | None = None,
+    include_diagnostics: bool = True,
 ) -> list[dict[str, Any]]:
     slide_id = slide["id"]
     exclusion_reasons = exclusion_reasons or {}
@@ -917,12 +920,22 @@ def _slide_native_facts(
         )
     )
 
-    for index, (first, first_box) in enumerate(positioned):
-        for second, second_box in positioned[index + 1 :]:
+    overlap_count = 0
+    overlap_area = 0.0
+    active: list[tuple[dict[str, Any], Box]] = []
+    for second, second_box in sorted(positioned, key=lambda item: (item[1][0], item[0]["id"])):
+        active = [(item, box) for item, box in active if _right(box) > second_box[0]]
+        for first, first_box in active:
+            if _bottom(first_box) <= second_box[1] or _bottom(second_box) <= first_box[1]:
+                continue
             overlap = _intersection(first_box, second_box)
             if overlap is None:
                 continue
             intersection_box, intersection_area = overlap
+            overlap_count += 1
+            overlap_area += _round(intersection_area)
+            if not include_diagnostics or overlap_count > MAX_OVERLAP_DETAILS:
+                continue
             first_area, second_area = _area(first_box), _area(second_box)
             smaller_area = min(first_area, second_area)
             union = first_area + second_area - intersection_area
@@ -941,6 +954,12 @@ def _slide_native_facts(
                     intersection_box,
                 )
             )
+        active.append((second, second_box))
+    facts.append(_fact("slide_overlap_summary", slide_id, {
+        "intersection_area": _round(overlap_area),
+        "pair_count": overlap_count,
+        "detail_count": min(overlap_count, MAX_OVERLAP_DETAILS) if include_diagnostics else 0,
+    }))
 
     alignment_groups: dict[tuple[str, ...], dict[str, Any]] = {}
     edge_specs = (
@@ -1019,7 +1038,10 @@ def _slide_native_facts(
         ("bottom", lambda value: _bottom(value), "y", "x"),
         ("center_y", lambda value: value[1] + value[3] / 2.0, "y", "x"),
     )
-    for index, (first, first_box) in enumerate(positioned):
+    mismatch_details = 0
+    for index, (first, first_box) in enumerate(positioned if include_diagnostics else ()):
+        if mismatch_details >= MAX_ALIGNMENT_MISMATCH_DETAILS:
+            break
         for second, second_box in positioned[index + 1 :]:
             pair_mismatches: list[tuple[float, str, str]] = []
             for edge, coordinate, axis, orthogonal_axis in mismatch_specs:
@@ -1047,6 +1069,9 @@ def _slide_native_facts(
                         _union_bbox((first_box, second_box)),
                     )
                 )
+                mismatch_details += 1
+                if mismatch_details >= MAX_ALIGNMENT_MISMATCH_DETAILS:
+                    break
 
     for axis, coordinate, start, end, orthogonal, direction in (
         (
@@ -1456,6 +1481,8 @@ def _slide_native_facts(
 def add_native_visual_evidence(
     deck: DeckIR,
     asset_bytes_by_part: Mapping[str, bytes] | None = None,
+    *,
+    include_diagnostics: bool = True,
 ) -> list[dict[str, Any]]:
     """Append native visual facts to ``deck.rendered_evidence``.
 
@@ -1488,6 +1515,7 @@ def add_native_visual_evidence(
                 slide_aspect_ratio,
                 exclusion_reasons,
                 image_occurrences,
+                include_diagnostics,
             )
         )
     return _add_facts(deck, facts)
