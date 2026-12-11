@@ -4,33 +4,64 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import zlib
 
 import pytest
 
 from pptx_forensics import ExtractionError, extract_document, extract_pdf
-from pptx_forensics.ocr import OcrResult, run_ocr
+from pptx_forensics.ocr import OcrResult, run_ocr, run_page_ocr
 from pptx_forensics.pdf import _filter_names
 from pptx_forensics.render import render_selected_pdf_pages
 from pptx_forensics.vision import run_selective_vision
 
 
-PDF_FIXTURE = Path(__file__).parents[1] / "SMART INDIA HACKATHON 2025.pdf"
+@pytest.fixture
+def pdf_fixture(tmp_path: Path) -> Path:
+    from pypdf import PdfWriter
+    from pypdf.annotations import Link
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject as Name, NumberObject, StreamObject
+
+    writer = PdfWriter()
+    writer.pdf_header = "%PDF-1.4"
+    page = writer.add_blank_page(width=720, height=405)
+    writer.add_blank_page(width=720, height=405)
+    image = StreamObject()
+    image._data = zlib.compress(bytes([160, 70, 45]) * (64 * 64))
+    image.update({
+        Name("/Type"): Name("/XObject"), Name("/Subtype"): Name("/Image"),
+        Name("/Width"): NumberObject(64), Name("/Height"): NumberObject(64),
+        Name("/BitsPerComponent"): NumberObject(8), Name("/ColorSpace"): Name("/DeviceRGB"),
+        Name("/Filter"): Name("/FlateDecode"),
+    })
+    font = DictionaryObject({Name("/Type"): Name("/Font"), Name("/Subtype"): Name("/Type1"),
+                             Name("/BaseFont"): Name("/Helvetica")})
+    page[Name("/Resources")] = DictionaryObject({
+        Name("/XObject"): DictionaryObject({Name("/Im1"): writer._add_object(image)}),
+        Name("/Font"): DictionaryObject({Name("/F1"): writer._add_object(font)}),
+    })
+    content = DecodedStreamObject()
+    content.set_data(b"BT /F1 25 Tf 40 355 Td (Synthetic presentation) Tj ET "
+                     b"q 240 0 0 240 100 60 cm /Im1 Do Q 450 100 100 120 re S")
+    page[Name("/Contents")] = writer._add_object(content)
+    writer.add_annotation(page_number=0, annotation=Link(rect=(40, 330, 410, 380), url="https://example.org/"))
+    fixture = tmp_path / "synthetic.pdf"
+    writer.write(fixture)
+    return fixture
 
 
-@pytest.mark.skipif(not PDF_FIXTURE.is_file(), reason="PDF fixture is not present")
-def test_extracts_native_pdf_fixture_and_retains_evidence(tmp_path: Path) -> None:
-    source_bytes = PDF_FIXTURE.read_bytes()
-    report = extract_pdf(PDF_FIXTURE, tmp_path / "evidence", include_visual_evidence=False)
+def test_extracts_native_pdf_fixture_and_retains_evidence(tmp_path: Path, pdf_fixture: Path) -> None:
+    source_bytes = pdf_fixture.read_bytes()
+    report = extract_pdf(pdf_fixture, tmp_path / "evidence", include_visual_evidence=False)
     canonical = report.to_dict()
 
     assert report.source_sha256 == hashlib.sha256(source_bytes).hexdigest()
     assert canonical["schema_version"] == "1.0"
     assert canonical["deck"]["source_format"] == "pdf"
     assert canonical["deck"]["pdf"]["version"] == "1.4"
-    assert canonical["deck"]["pdf"]["page_count"] == 8
+    assert canonical["deck"]["pdf"]["page_count"] == 2
     assert canonical["provenance"]["native_layer"] == "native_pdf"
-    assert len(canonical["slides"]) == 8
-    assert canonical["slides"][0]["text"][0] == "SMART INDIA HACKATHON 2025"
+    assert len(canonical["slides"]) == 2
+    assert canonical["slides"][0]["text"][0] == "Synthetic presentation"
     assert all(item["source"]["layer"] == "native_pdf" for item in canonical["objects"])
     assert sum(item["type"] == "text" for item in canonical["objects"]) > 0
     assert sum(item["type"] == "image" for item in canonical["objects"]) > 0
@@ -111,20 +142,23 @@ def test_encrypted_pdf_requires_explicit_password(tmp_path: Path) -> None:
     assert report.canonical.deck["pdf"]["security"]["password_supplied"] is True
 
 
-@pytest.mark.skipif(not PDF_FIXTURE.is_file(), reason="PDF fixture is not present")
-def test_pdf_assets_are_available_to_ocr_without_reopening_as_zip(tmp_path: Path) -> None:
+def test_pdf_assets_are_available_to_ocr_without_reopening_as_zip(tmp_path: Path, pdf_fixture: Path) -> None:
     class FakeOcr:
         name = "fake-ocr"
         version = "1.0"
 
         def recognize(self, image: bytes, content_type: str) -> OcrResult:
-            assert image
+            assert image.startswith(b"\x89PNG")
+            assert content_type == "image/png"
             return OcrResult("ok", "native-stage-test", [], [], 10, 10, 1.0)
 
-    report = extract_pdf(PDF_FIXTURE, include_visual_evidence=False)
+    report = extract_pdf(pdf_fixture)
+    asset = report.canonical.assets[0]
+    assert asset["content_type"] == "application/octet-stream"
+    assert hashlib.sha256(report.asset_bytes(asset["id"])).hexdigest() == asset["sha256"]
     records = run_ocr(
         report,
-        PDF_FIXTURE,
+        pdf_fixture,
         slides=[1],
         adapter=FakeOcr(),
         cache_dir=tmp_path / "ocr-cache",
@@ -137,14 +171,14 @@ def test_pdf_assets_are_available_to_ocr_without_reopening_as_zip(tmp_path: Path
     report.canonical.validate()
 
 
-@pytest.mark.skipif(not PDF_FIXTURE.is_file() or shutil.which("pdftocairo") is None, reason="PDF fixture or Poppler is not present")
-def test_pdf_pages_render_as_png_evidence(tmp_path: Path) -> None:
-    report = extract_pdf(PDF_FIXTURE, tmp_path / "evidence", include_visual_evidence=False)
+@pytest.mark.skipif(shutil.which("pdftocairo") is None, reason="Poppler is not installed")
+def test_pdf_pages_render_as_png_evidence(tmp_path: Path, pdf_fixture: Path) -> None:
+    report = extract_pdf(pdf_fixture, tmp_path / "evidence", include_visual_evidence=False)
     records = render_selected_pdf_pages(
         report,
-        PDF_FIXTURE,
+        pdf_fixture,
         tmp_path / "evidence",
-        [1],
+        [1, 2],
         cache_dir=tmp_path / "render-cache",
         dpi=36,
     )
@@ -153,11 +187,11 @@ def test_pdf_pages_render_as_png_evidence(tmp_path: Path) -> None:
     assert records[0]["value"]["image_size"] == [360, 203]
     assert (tmp_path / "evidence/rendered/slide-01.png").is_file()
     assert report.canonical.slides[0]["visual_evidence_visibility"]["rendered"] == "verified"
+    assert len(records) == 2
     report.canonical.validate()
 
 
-@pytest.mark.skipif(not PDF_FIXTURE.is_file(), reason="PDF fixture is not present")
-def test_pdf_assets_are_available_to_vision_without_zip_assumptions(tmp_path: Path) -> None:
+def test_pdf_assets_are_available_to_vision_without_zip_assumptions(tmp_path: Path, pdf_fixture: Path) -> None:
     class FakeVision:
         name = "fake-vision"
         version = "1.0"
@@ -178,11 +212,11 @@ def test_pdf_assets_are_available_to_vision_without_zip_assumptions(tmp_path: Pa
                 }
             )
 
-    report = extract_pdf(PDF_FIXTURE, include_visual_evidence=False)
-    asset = next(item for item in report.canonical.assets if item["content_type"] == "image/jpeg")
+    report = extract_pdf(pdf_fixture)
+    asset = report.canonical.assets[0]
     records = run_selective_vision(
         report,
-        PDF_FIXTURE,
+        pdf_fixture,
         slides=[1],
         asset_ids=[asset["id"]],
         adapter=FakeVision(),
@@ -195,4 +229,49 @@ def test_pdf_assets_are_available_to_vision_without_zip_assumptions(tmp_path: Pa
 
     assert records[0]["value"]["metadata"]["asset_images"]
     assert records[0]["value"]["status"] == "partial"
+    report.canonical.validate()
+
+
+def test_pdf_render_batches_cache_misses_and_keeps_ocr_derived(
+    tmp_path: Path, pdf_fixture: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+
+    report = extract_pdf(pdf_fixture)
+    target = tmp_path / "rendered-output"
+    commands = []
+
+    def poppler(command, **kwargs):
+        if command[-1] == "-v":
+            return SimpleNamespace(stdout="", stderr="pdftocairo synthetic")
+        commands.append(command)
+        first, last = (int(command[command.index(flag) + 1]) for flag in ("-f", "-l"))
+        for page in range(first, last + 1):
+            Image.new("RGB", (100, 60), "white").save(f"{command[-1]}-{page}.png")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("pptx_forensics.render.subprocess.run", poppler)
+    cache = tmp_path / "render-cache"
+    records = render_selected_pdf_pages(report, pdf_fixture, target, [1, 2], executable="fake-poppler", cache_dir=cache)
+    assert len(commands) == 1
+    assert len(records) == 2
+    records = render_selected_pdf_pages(report, pdf_fixture, target, [2], executable="fake-poppler", cache_dir=cache)
+    assert len(commands) == 1
+    assert records[0]["source"]["cache_hit"]
+
+    class FakeOcr:
+        name = "fake-ocr"
+        version = "1.0"
+
+        def recognize(self, image, content_type):
+            return OcrResult("ok", "Recovered page text", [], [], 100, 60, 0.9)
+
+    records = run_page_ocr(report, target / "rendered", adapter=FakeOcr(), cache_dir=tmp_path / "page-cache")
+    assert [item["slide_id"] for item in records] == ["slide-02"]
+    assert report.canonical.slides[1]["text"] == []
+    slide = report.to_evaluator_dict()["slides"][1]
+    assert slide["visible_text"] == ""
+    assert slide["derived_page_text"] == "Recovered page text"
+    assert slide["derived_page_text_ref"] == records[0]["id"]
     report.canonical.validate()

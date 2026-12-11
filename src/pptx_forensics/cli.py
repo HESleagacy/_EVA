@@ -12,7 +12,7 @@ from .extractor import ExtractionError, extract_document
 from .config import load_dotenv
 from .diagrams import reconstruct_raster_diagrams
 from .evaluation import evaluate_report
-from .ocr import run_ocr
+from .ocr import run_ocr, run_page_ocr
 from .render import parse_slide_range, render_selected_pdf_pages, render_selected_slides
 from .vision import DEFAULT_MAX_OUTPUT_TOKENS, run_selective_vision
 
@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", type=Path, help="write the Markdown report to this path; it must end in .md")
     parser.add_argument("--deck-ir-output", type=Path, help="write the canonical DeckIR JSON after all selected evidence stages")
     parser.add_argument("--render-slides", help="render selected slides/pages, e.g. 1,3-5")
+    parser.add_argument("--rasterize", action="store_true", help="also write PPTX slide PNGs using rsvg-convert")
     parser.add_argument("--aurochs-root", type=Path, help="sparse Aurochs checkout (or use AUROCHS_ROOT)")
     parser.add_argument("--render-cache-dir", type=Path, help="render cache directory")
     parser.add_argument("--pdf-render-dpi", type=int, default=144, help="PDF page render resolution when the source is a PDF")
@@ -56,6 +57,11 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--evaluation-output requires --evaluate")
     if args.render_slides and args.evidence_dir is None:
         parser.error("--evidence-dir is required when --render-slides is used")
+    if args.rasterize and not args.render_slides:
+        parser.error("--rasterize requires --render-slides")
+    if args.native_only and any((args.render_slides, args.ocr_slides, args.ocr_assets,
+                                 args.diagram_slides, args.diagram_assets, args.vision_slides, args.vision_assets)):
+        parser.error("--native-only cannot be combined with derived evidence selections")
     if args.output is not None and args.output.suffix.casefold() != ".md":
         parser.error("--output must end in .md")
     try:
@@ -90,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
                     slides,
                     renderer_root=args.aurochs_root,
                     cache_dir=args.render_cache_dir,
+                    rasterize=args.rasterize or bool(args.vision_slides),
                 )
         if (args.ocr_slides or args.ocr_assets) and not args.skip_ocr:
             try:
@@ -97,6 +104,8 @@ def main(argv: list[str] | None = None) -> int:
             except ValueError as exc:
                 parser.error(str(exc))
             ocr_assets = [item for item in args.ocr_assets.split(",") if item] if args.ocr_assets else None
+            if ocr_slides and args.evidence_dir and args.render_slides and report.convenience.get("adapter") == "pdf":
+                run_page_ocr(report, args.evidence_dir / "rendered", slides=ocr_slides, cache_dir=args.ocr_cache_dir)
             run_ocr(
                 report,
                 args.source,

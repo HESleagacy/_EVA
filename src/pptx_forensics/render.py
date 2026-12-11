@@ -10,16 +10,23 @@ import shutil
 import shlex
 import subprocess
 import tempfile
+from time import monotonic
 from typing import Any, Mapping, Sequence
 
 from defusedxml import ElementTree as SafeET
 
+from .cache import atomic_write
 from .models import ExtractionReport
+from .limits import MAX_RENDER_BYTES, MAX_RENDER_PIXELS
 from .visual import rendered_geometry_evidence
 
 RENDERER = "aurochs"
-RUNNER = Path(__file__).resolve().parents[2] / "renderers" / "aurochs" / "runner.ts"
+RUNNER = Path(__file__).resolve().parent / "_renderers" / "aurochs.ts"
 MAX_SLIDE_RANGE = 10_000
+MAX_RENDER_EDGE = 1600
+RENDER_TIMEOUT = 45
+RENDER_STAGE_TIMEOUT = 90
+MAX_PPTX_RASTERS = 32
 
 
 def parse_slide_range(value: str) -> list[int]:
@@ -52,9 +59,10 @@ def _renderer_version(renderer_root: Path) -> str:
             capture_output=True,
             text=True,
             check=True,
+            timeout=5,
         )
         return result.stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
+    except (OSError, subprocess.SubprocessError):
         return "unknown"
 
 
@@ -83,6 +91,40 @@ def _set_render_visibility(report: ExtractionReport, slides: Sequence[int], stat
     for slide in report.canonical.slides:
         if slide.get("id") in wanted:
             slide.setdefault("visual_evidence_visibility", {})["rendered"] = status
+
+
+def _valid_png(data: bytes) -> bool:
+    dimensions = _png_dimensions(data)
+    return bool(
+        dimensions and 0 < dimensions[0] * dimensions[1] <= MAX_RENDER_PIXELS
+        and len(data) <= MAX_RENDER_BYTES
+        and data.endswith(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+    )
+
+
+def _write_analysis_png(svg: bytes, target: Path, cached: Path | None, rasterizer: str, timeout: float) -> None:
+    if cached is not None and (data := _read_render_png(cached)) is not None:
+        target.write_bytes(data)
+        return
+    # Feed the SVG on stdin so relative resource references have no file base.
+    with tempfile.TemporaryDirectory(prefix="pptx-raster-") as work:
+        generated = Path(work) / "slide.png"
+        subprocess.run(
+            [rasterizer, "--keep-aspect-ratio", "--width", str(MAX_RENDER_EDGE), "--height",
+             str(MAX_RENDER_EDGE), "--output", str(generated)],
+            input=svg, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True, timeout=min(timeout, 15),
+        )
+        if generated.stat().st_size > MAX_RENDER_BYTES:
+            raise ValueError("derived PNG exceeds the render byte limit")
+        data = generated.read_bytes()
+        if not _valid_png(data):
+            raise ValueError("rasterizer did not produce a bounded PNG")
+        target.write_bytes(data)
+        if cached is not None:
+            try:
+                atomic_write(cached, data)
+            except OSError:
+                pass  # A cache is an optimization, not a scoring dependency.
 
 
 def _svg_visual_features(data: bytes) -> dict[str, Any]:
@@ -122,6 +164,7 @@ def render_selected_slides(
     renderer_root: str | Path | None = None,
     cache_dir: str | Path | None = None,
     bun_command: str | None = None,
+    rasterize: bool = False,
 ) -> list[dict[str, Any]]:
     """Render only selected slides and append hash/provenance evidence.
 
@@ -152,6 +195,7 @@ def render_selected_slides(
     selected = sorted(set(selected))
     if not selected:
         return []
+    deadline = monotonic() + RENDER_STAGE_TIMEOUT
 
     output_root = Path(evidence_dir).expanduser().resolve()
     rendered_root = output_root / "rendered"
@@ -192,21 +236,33 @@ def render_selected_slides(
         return []
 
     source_path = Path(source).expanduser().resolve()
-    renderer_version = _renderer_version(root)
+    renderer_version = f"{_renderer_version(root)}+{hashlib.sha256(RUNNER.read_bytes()).hexdigest()[:16]}"
+    rasterizer = shutil.which("rsvg-convert") if rasterize else None
+    raster_version = _pdf_renderer_version(rasterizer, "--version") if rasterizer else ""
+    if rasterize and not rasterizer:
+        _warning(report, "PPTX analysis images unavailable: install rsvg-convert")
+    if rasterizer and len(selected) > MAX_PPTX_RASTERS:
+        _warning(report, f"PPTX analysis images are limited to {MAX_PPTX_RASTERS} slides per run")
     cache_root = _cache_root(cache_dir)
     try:
         cache_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         _warning(report, f"Aurochs render cache is unavailable: {exc}")
-        _set_render_visibility(report, selected, "failed")
-        return []
+        cache_root = None
     evidence: list[dict[str, Any]] = []
     uncached = []
     cached_paths: dict[int, Path] = {}
     for slide in selected:
         key = _cache_key(report.source_sha256, slide, renderer_version)
+        if cache_root is None:
+            uncached.append(slide)
+            continue
         cached = cache_root / f"{_cache_filename(key)}.svg"
-        if cached.is_file():
+        try:
+            usable = cached.stat().st_size <= MAX_RENDER_BYTES and _svg_visual_features(cached.read_bytes()).get("status") == "ok"
+        except OSError:
+            usable = False
+        if usable:
             cached_paths[slide] = cached
         else:
             uncached.append(slide)
@@ -227,8 +283,8 @@ def render_selected_slides(
                 str(root),
             ]
             try:
-                completed = subprocess.run(command, capture_output=True, text=True, check=False)
-            except OSError as exc:
+                completed = subprocess.run(command, capture_output=True, text=True, check=False, timeout=RENDER_TIMEOUT)
+            except (OSError, subprocess.TimeoutExpired) as exc:
                 _warning(report, f"Aurochs rendering failed to start: {exc}")
                 _set_render_visibility(report, selected, "failed")
                 return []
@@ -279,22 +335,39 @@ def render_selected_slides(
                     _warning(report, f"Aurochs slide {slide} produced no SVG")
                     continue
                 key = _cache_key(report.source_sha256, slide, renderer_version)
-                cached = cache_root / f"{_cache_filename(key)}.svg"
                 try:
-                    shutil.copyfile(rendered_path, cached)
-                except OSError as exc:
-                    _warning(report, f"Aurochs slide {slide} could not be cached: {exc}")
+                    if rendered_path.stat().st_size > MAX_RENDER_BYTES:
+                        raise ValueError("SVG exceeds the render byte limit")
+                    data = rendered_path.read_bytes()
+                    if _svg_visual_features(data).get("status") != "ok":
+                        raise ValueError("renderer produced invalid SVG")
+                except (OSError, ValueError) as exc:
+                    _warning(report, f"Aurochs slide {slide} could not be read: {exc}")
                     continue
-                cached_paths[slide] = cached
+                if cache_root is not None:
+                    cached = cache_root / f"{_cache_filename(key)}.svg"
+                    try:
+                        atomic_write(cached, data)
+                        cached_paths[slide] = cached
+                        continue
+                    except OSError as exc:
+                        _warning(report, f"Aurochs slide {slide} could not be cached: {exc}")
+                output = rendered_root / f"slide-{slide:02d}.svg"
+                try:
+                    output.write_bytes(data)
+                    cached_paths[slide] = output
+                except OSError as exc:
+                    _warning(report, f"Aurochs slide {slide} could not be written: {exc}")
 
-    for slide in selected:
+    for index, slide in enumerate(selected):
         cached = cached_paths.get(slide)
         if cached is None:
             _set_render_visibility(report, [slide], "failed")
             continue
         output_path = rendered_root / f"slide-{slide:02d}.svg"
         try:
-            shutil.copyfile(cached, output_path)
+            if cached != output_path:
+                shutil.copyfile(cached, output_path)
             data = output_path.read_bytes()
         except OSError as exc:
             _warning(report, f"Aurochs slide {slide} could not be copied: {exc}")
@@ -305,6 +378,17 @@ def render_selected_slides(
         if visual_features.get("status") != "ok":
             _warning(report, f"Aurochs slide {slide} produced invalid SVG evidence")
         render_status = "verified" if visual_features.get("status") == "ok" else "failed"
+        raster_path = None
+        remaining = deadline - monotonic()
+        if rasterizer and render_status == "verified" and index < MAX_PPTX_RASTERS and remaining > 0:
+            png = output_path.with_suffix(".png")
+            png_key = _cache_filename(f"{key}+{raster_version}+{MAX_RENDER_EDGE}+png")
+            try:
+                cached_png = cache_root / f"{png_key}.png" if cache_root is not None else None
+                _write_analysis_png(data, png, cached_png, rasterizer, remaining)
+                raster_path = str(png.relative_to(output_root))
+            except (OSError, ValueError, subprocess.SubprocessError) as exc:
+                _warning(report, f"PPTX slide {slide} PNG rasterization failed: {exc}")
         record = {
             "id": f"rendered-slide-{slide:02d}",
             "slide_id": f"slide-{slide:02d}",
@@ -318,6 +402,7 @@ def render_selected_slides(
                 "bytes": len(data),
                 "cache_key": key,
                 "visual_features": visual_features,
+                "analysis_image": raster_path,
                 "status": render_status,
             },
             "status": render_status,
@@ -327,16 +412,20 @@ def render_selected_slides(
                 "layer": "rendered_cv",
                 "renderer": RENDERER,
                 "renderer_version": renderer_version,
-                "runner": str(RUNNER.relative_to(RUNNER.parents[2])),
+                "runner": RUNNER.name,
                 "cache_hit": slide in cached_paths and slide not in runner_results,
                 "status": render_status,
             },
         }
-        existing = next((item for item in report.canonical.rendered_evidence if item.get("id") == record["id"]), None)
-        if existing is None:
+        existing_index = next(
+            (index for index, item in enumerate(report.canonical.rendered_evidence) if item.get("id") == record["id"]),
+            None,
+        )
+        if existing_index is None:
             report.canonical.add_evidence("rendered_evidence", record)
-            existing = record
-        evidence.append(existing)
+        else:
+            report.canonical.rendered_evidence[existing_index] = record
+        evidence.append(record)
         slide_record = next((item for item in report.canonical.slides if item.get("id") == f"slide-{slide:02d}"), None)
         if slide_record is not None:
             visibility = slide_record.setdefault("visual_evidence_visibility", {})
@@ -345,23 +434,34 @@ def render_selected_slides(
     return evidence
 
 
-def _pdf_renderer_version(executable: str) -> str:
+def _pdf_renderer_version(executable: str, flag: str = "-v") -> str:
     try:
-        result = subprocess.run([executable, "-v"], capture_output=True, text=True, check=False)
-    except OSError:
+        result = subprocess.run([executable, flag], capture_output=True, text=True, check=False, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
         return "unknown"
     output = (result.stdout or result.stderr).strip().splitlines()
     return output[0].strip() if output else "unknown"
 
 
 def _pdf_render_cache_key(source_hash: str, page: int, renderer_version: str, dpi: int) -> str:
-    return f"{source_hash}+{page}+pdftocairo+{renderer_version}+{dpi}"
+    return f"{source_hash}+{page}+pdftocairo+{renderer_version}+{dpi}+limit-{MAX_RENDER_EDGE}"
 
 
 def _png_dimensions(data: bytes) -> tuple[int, int] | None:
     if len(data) < 24 or data[:8] != b"\x89PNG\r\n\x1a\n" or data[12:16] != b"IHDR":
         return None
     return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+
+
+def _read_render_png(path: Path) -> bytes | None:
+    try:
+        if path.stat().st_size > MAX_RENDER_BYTES:
+            return None
+        with path.open("rb") as stream:
+            data = stream.read(MAX_RENDER_BYTES + 1)
+        return data if _valid_png(data) else None
+    except OSError:
+        return None
 
 
 def render_selected_pdf_pages(
@@ -393,6 +493,7 @@ def render_selected_pdf_pages(
     selected = sorted(set(selected))
     if not selected:
         return []
+    deadline = monotonic() + RENDER_STAGE_TIMEOUT
 
     output_root = Path(evidence_dir).expanduser().resolve()
     rendered_root = output_root / "rendered"
@@ -413,65 +514,79 @@ def render_selected_pdf_pages(
         cache_root.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         _warning(report, f"PDF render cache is unavailable: {exc}")
-        _set_render_visibility(report, selected, "failed")
-        return []
+        cache_root = None
 
     source_path = Path(source).expanduser().resolve()
     evidence: list[dict[str, Any]] = []
+    cache_paths = {
+        page: cache_root / f"{_cache_filename(_pdf_render_cache_key(report.source_sha256, page, renderer_version, dpi))}.png"
+        for page in selected
+    } if cache_root is not None else {}
+    cache_hits: set[int] = set()
+    sizes = {
+        slide["number"]: slide.get("native_pdf", {}).get("display_size_points")
+        for slide in report.canonical.slides
+    }
+    missing: list[tuple[bool, list[int]]] = []
     for page in selected:
-        cache_key = _pdf_render_cache_key(report.source_sha256, page, renderer_version, dpi)
-        cached = cache_root / f"{hashlib.sha256(cache_key.encode('utf-8')).hexdigest()}.png"
-        cache_hit = cached.is_file()
-        if cache_hit:
+        data = _read_render_png(cache_paths[page]) if page in cache_paths else None
+        if data is not None:
             try:
-                cache_hit = _png_dimensions(cached.read_bytes()) is not None
-            except OSError:
-                cache_hit = False
-        if not cache_hit:
-            with tempfile.TemporaryDirectory(prefix="pptx-forensics-pdf-") as temporary:
-                prefix = Path(temporary) / "page"
-                command = [
-                    renderer,
-                    "-singlefile",
-                    "-f",
-                    str(page),
-                    "-l",
-                    str(page),
-                    "-png",
-                    "-r",
-                    str(dpi),
-                    str(source_path),
-                    str(prefix),
-                ]
-                try:
-                    completed = subprocess.run(command, capture_output=True, text=True, check=False, timeout=30.0)
-                except subprocess.TimeoutExpired:
-                    _warning(report, f"PDF page {page} rendering timed out after 30s")
-                    _set_render_visibility(report, [page], "failed")
-                    continue
-                except OSError as exc:
-                    _warning(report, f"PDF page {page} rendering failed to start: {exc}")
-                    _set_render_visibility(report, [page], "failed")
-                    continue
+                (rendered_root / f"slide-{page:02d}.png").write_bytes(data)
+                cache_hits.add(page)
+                continue
+            except OSError as exc:
+                _warning(report, f"PDF cached page {page} could not be copied: {exc}")
+        size = sizes.get(page)
+        capped = not size or max(size) * dpi / 72 > MAX_RENDER_EDGE
+        if missing and missing[-1][0] == capped and missing[-1][1][-1] + 1 == page and len(missing[-1][1]) < 16:
+            missing[-1][1].append(page)
+        else:
+            missing.append((capped, [page]))
+
+    generated_pages: set[int] = set()
+    for capped, group in missing:
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            _warning(report, "PDF render stage exceeded its time budget")
+            break
+        with tempfile.TemporaryDirectory(prefix="pptx-forensics-pdf-") as temporary:
+            prefix = Path(temporary) / "page"
+            command = [renderer, "-f", str(group[0]), "-l", str(group[-1]), "-png", "-r", str(dpi)]
+            if capped:
+                command += ["-scale-to", str(MAX_RENDER_EDGE)]
+            command += [str(source_path), str(prefix)]
+            try:
+                completed = subprocess.run(command, capture_output=True, text=True, check=False, timeout=min(RENDER_TIMEOUT, remaining))
                 if completed.returncode != 0:
-                    detail = completed.stderr.strip() or completed.stdout.strip() or "unknown renderer error"
-                    _warning(report, f"PDF page {page} rendering failed: {detail}")
-                    _set_render_visibility(report, [page], "failed")
+                    _warning(report, f"PDF renderer reported an error for pages {group[0]}–{group[-1]}: {completed.stderr.strip()[:500]}")
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                _warning(report, f"PDF pages {group[0]}–{group[-1]} rendering did not complete: {exc}")
+                continue
+            for generated in prefix.parent.glob("page-*.png"):
+                suffix = generated.stem.rsplit("-", 1)[-1]
+                if not suffix.isdecimal() or int(suffix) not in group:
                     continue
-                generated = Path(f"{prefix}.png")
-                if not generated.is_file():
-                    _warning(report, f"PDF page {page} renderer produced no PNG")
-                    _set_render_visibility(report, [page], "failed")
+                page = int(suffix)
+                data = _read_render_png(generated)
+                if data is None:
                     continue
                 try:
-                    shutil.copyfile(generated, cached)
+                    (rendered_root / f"slide-{page:02d}.png").write_bytes(data)
+                    generated_pages.add(page)
+                    if page in cache_paths:
+                        atomic_write(cache_paths[page], data)
                 except OSError as exc:
-                    _warning(report, f"PDF page {page} could not be cached: {exc}")
-                    _set_render_visibility(report, [page], "failed")
-                    continue
+                    _warning(report, f"PDF page {page} output or cache write failed: {exc}")
+
+    for page in selected:
+        if page not in generated_pages and page not in cache_hits:
+            _warning(report, f"PDF page {page} produced no usable PNG")
+            _set_render_visibility(report, [page], "failed")
+            continue
+        cache_key = _pdf_render_cache_key(report.source_sha256, page, renderer_version, dpi)
         output_path = rendered_root / f"slide-{page:02d}.png"
         try:
-            shutil.copyfile(cached, output_path)
             data = output_path.read_bytes()
         except OSError as exc:
             _warning(report, f"PDF page {page} could not be copied: {exc}")
@@ -504,7 +619,7 @@ def render_selected_pdf_pages(
                 "layer": "rendered_cv",
                 "renderer": "pdftocairo",
                 "renderer_version": renderer_version,
-                "cache_hit": cache_hit,
+                "cache_hit": page in cache_hits,
                 "status": status,
             },
         }

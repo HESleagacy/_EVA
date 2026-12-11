@@ -1,31 +1,23 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fetch only Aurochs' core, PPTX parser, and PPTX SVG-renderer dependency trees.
-# The checkout is intentionally external to the Python package.
+# Keep the pinned workspace external to the Python package. Bun's frozen
+# workspace lockfile requires all workspace manifests, not a subset.
 root="${AUROCHS_ROOT:-vendor/aurochs}"
 repo="https://github.com/trkbt10/aurochs.git"
+revision="1340668e29642cfa94eaacdbc5c5a02806993b1f"
 
 if [[ ! -d "$root/.git" ]]; then
   git clone --filter=blob:none --sparse "$repo" "$root"
+  git -C "$root" checkout --detach "$revision"
+elif [[ "$(git -C "$root" rev-parse HEAD)" != "$revision" ]]; then
+  printf '%s\n' "Existing Aurochs checkout is not at required revision $revision. Use a new AUROCHS_ROOT; the existing checkout was not changed." >&2
+  exit 1
 fi
 
-git -C "$root" sparse-checkout set \
-  package.json bun.lock bunfig.toml tsconfig.json \
-  packages/@aurochs \
-  packages/@aurochs-office/chart \
-  packages/@aurochs-office/diagram \
-  packages/@aurochs-office/drawing-ml \
-  packages/@aurochs-office/ooxml \
-  packages/@aurochs-office/opc \
-  packages/@aurochs-office/pptx \
-  packages/@aurochs-office/vba \
-  packages/@aurochs-office/xlsx \
-  packages/@aurochs-renderer/chart \
-  packages/@aurochs-renderer/diagram \
-  packages/@aurochs-renderer/drawing-ml \
-  packages/@aurochs-renderer/pptx \
-  packages/@aurochs-renderer/svg
+if [[ "$(git -C "$root" config --bool core.sparseCheckout || true)" == true ]]; then
+  git -C "$root" sparse-checkout add packages
+fi
 
 if ! command -v bun >/dev/null 2>&1; then
   printf '%s\n' "Aurochs source fetched. Install Bun 1.3.x before installing dependencies." >&2
@@ -34,5 +26,4 @@ fi
 
 # The Python bridge only imports Aurochs' PPTX/SVG packages; Puppeteer's browser
 # is used by unrelated workspace tooling and is not required for rendering.
-PUPPETEER_SKIP_DOWNLOAD="${PUPPETEER_SKIP_DOWNLOAD:-1}" \
-  bun install --cwd "$root" --frozen-lockfile
+bun install --cwd "$root" --production --frozen-lockfile --ignore-scripts
