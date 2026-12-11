@@ -544,8 +544,8 @@ def test_raster_diagram_missing_ocr_remains_unverified(tmp_path: Path) -> None:
 
 def test_raster_candidate_edges_require_two_endpoints_and_stay_unverified(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeImage:
-        def getdata(self) -> list[int]:
-            return [255] * 100
+        def tobytes(self) -> bytes:
+            return b"\xff" * 100
 
     monkeypatch.setattr(diagrams, "_load_raster", lambda data: (FakeImage(), 10, 10, None))
     monkeypatch.setattr(

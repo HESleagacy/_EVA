@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 import json
 import math
-from typing import Any, Mapping
+from collections.abc import Mapping
+from typing import Any
 
 DECKIR_SCHEMA = "deck-ir"
 # Bump this value for every canonical schema change; validation pins v1.
@@ -473,9 +474,10 @@ class ExtractionReport:
     evidence_dir: str | None = None
     warnings: list[str] = field(default_factory=list)
     canonical: DeckIR | None = None
-    # PDF assets are kept in memory so optional evidence stages do not need to
+    # Assets are kept in memory so optional evidence stages do not need to
     # reopen the source with a format-specific container assumption.
     asset_bytes_by_id: dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
+    analysis_images_by_id: dict[str, bytes] = field(default_factory=dict, repr=False, compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         """Return the full DeckIR contract used by pipeline diagnostics."""
@@ -506,11 +508,19 @@ class ExtractionReport:
         payload = asdict(self)
         payload.pop("canonical", None)
         payload.pop("asset_bytes_by_id", None)
+        payload.pop("analysis_images_by_id", None)
         return payload
 
     def asset_bytes(self, asset_id: str) -> bytes | None:
         """Return retained native asset bytes for optional evidence stages."""
         return self.asset_bytes_by_id.get(asset_id)
+
+    def analysis_image(self, asset: Mapping) -> tuple[bytes | None, str]:
+        """Return the normalized image when available; never replace native bytes."""
+        asset_id = asset["id"]
+        if asset_id in self.analysis_images_by_id:
+            return self.analysis_images_by_id[asset_id], "image/png"
+        return self.asset_bytes(asset_id), asset.get("content_type", "application/octet-stream")
 
     def to_json(self) -> str:
         from .output import render_semantic_json

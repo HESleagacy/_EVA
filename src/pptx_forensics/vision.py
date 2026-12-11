@@ -21,10 +21,10 @@ from typing import Any, Mapping, Protocol, Sequence
 import urllib.error
 import urllib.parse
 import urllib.request
-import zipfile
 
 from .models import ExtractionReport, IMAGE_ROLES as DECK_IMAGE_ROLES
 from .ocr import run_ocr
+from .cache import atomic_write
 from .config import load_dotenv
 
 
@@ -43,6 +43,9 @@ LOW_OCR_CONFIDENCE = 0.65
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_RETRIES = 2
 DEFAULT_CIRCUIT_BREAKER_FAILURES = 3
+MAX_VISION_REQUEST_BYTES = 8 * 1024 * 1024
+MAX_VISION_QUEUE_BYTES = 24 * 1024 * 1024
+MAX_VISION_TARGETS = 32
 SUPPORTED_IMAGE_MIMES = {
     "image/png",
     "image/jpeg",
@@ -206,22 +209,21 @@ class GeminiVisionAdapter:
                 "responseSchema": _gemini_response_schema(),
             },
         }
-        encoded_key = urllib.parse.quote(self.api_key, safe="")
-        url = f"{self.endpoint}/{urllib.parse.quote(self.model, safe='')}:generateContent?key={encoded_key}"
+        url = f"{self.endpoint}/{urllib.parse.quote(self.model, safe='')}:generateContent"
         request = urllib.request.Request(
             url,
             data=json.dumps(request_payload, sort_keys=True, separators=(",", ":")).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
         started = perf_counter()
         try:
             with urllib.request.urlopen(request, timeout=timeout) as response:
-                response_payload = json.loads(response.read().decode("utf-8"))
+                response_payload = json.loads(response.read(2 * 1024 * 1024 + 1).decode("utf-8"))
         except urllib.error.HTTPError as exc:
             self.last_duration_seconds = round(perf_counter() - started, 6)
-            detail = exc.read().decode("utf-8", errors="replace")[:500]
-            raise VisionRequestError(f"Gemini HTTP {exc.code}: {detail}") from exc
+            exc.close()
+            raise VisionRequestError(f"Gemini HTTP {exc.code}") from exc
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
             self.last_duration_seconds = round(perf_counter() - started, 6)
             raise VisionRequestError(f"Gemini request failed: {exc}") from exc
@@ -1045,8 +1047,8 @@ def _write_cache(
     evidence_status: str | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
+    atomic_write(
+        path,
         json.dumps(
             {
                 "content_hash": key,
@@ -1062,10 +1064,8 @@ def _write_cache(
             sort_keys=True,
             separators=(",", ":"),
             allow_nan=False,
-        ),
-        encoding="utf-8",
+        ).encode("utf-8"),
     )
-    temporary.replace(path)
 
 
 def _upsert_vision_record(deck: Any, record: dict[str, Any]) -> dict[str, Any]:
@@ -1133,11 +1133,16 @@ def _rendered_image(
         path = root / "rendered" / f"{slide_id}{suffix}"
         if not path.is_file():
             path = root / f"{slide_id}{suffix}"
-        if path.is_file() and (mime := _mime_for_path(path)):
-            try:
-                return VisionImage(f"rendered:{slide_id}", mime, path.read_bytes())
-            except OSError:
-                return None
+        try:
+            path = path.resolve()
+            if path.is_relative_to(root) and path.is_file() and (mime := _mime_for_path(path)):
+                if path.stat().st_size <= MAX_VISION_REQUEST_BYTES:
+                    with path.open("rb") as stream:
+                        data = stream.read(MAX_VISION_REQUEST_BYTES + 1)
+                    if len(data) <= MAX_VISION_REQUEST_BYTES:
+                        return VisionImage(f"rendered:{slide_id}", mime, data)
+        except (OSError, RuntimeError):
+            continue
     return None
 
 
@@ -1174,15 +1179,20 @@ def _analyze_with_retries(
     timeout: float,
     retries: int,
     retry_backoff: float,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Execute one request and return auditable result metadata."""
     started = perf_counter()
     attempts = 0
     error: str | None = None
     for attempt in range(max(0, retries) + 1):
+        remaining = timeout if deadline is None else min(timeout, deadline - perf_counter())
+        if remaining <= 0:
+            error = "vision deadline exceeded"
+            break
         attempts = attempt + 1
         try:
-            response = adapter.analyze(prompt, images, timeout)
+            response = adapter.analyze(prompt, images, remaining)
             if isinstance(response, dict):
                 candidate = response
                 response_text = json.dumps(response, sort_keys=True, separators=(",", ":"))
@@ -1218,7 +1228,12 @@ def _analyze_with_retries(
             error = str(exc)
             if attempt < max(0, retries) and (_retryable_vision_error(exc) or _invalid_vision_response(exc)):
                 if retry_backoff > 0:
-                    time.sleep(retry_backoff * (2**attempt))
+                    delay = retry_backoff * (2**attempt)
+                    if deadline is not None and perf_counter() + delay >= deadline:
+                        break
+                    time.sleep(delay)
+                continue
+            break
     return {
         "status": "failed",
         "error": error,
@@ -1258,10 +1273,14 @@ def run_selective_vision(
     max_output_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     max_concurrency: int = 2,
     circuit_breaker_failures: int = DEFAULT_CIRCUIT_BREAKER_FAILURES,
+    total_timeout: float = 90.0,
 ) -> list[dict[str, Any]]:
     """Run selective Gemini analysis without changing native or derived facts."""
     if skip or report.canonical is None:
         return []
+    if not all(math.isfinite(value) and value > 0 for value in (timeout, total_timeout)):
+        raise ValueError("vision timeouts must be finite and positive")
+    deadline = perf_counter() + total_timeout
     load_dotenv()
     configured_model = model or os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL)
     deck = report.canonical
@@ -1290,6 +1309,7 @@ def run_selective_vision(
             asset_ids=asset_ids,
             cache_dir=ocr_cache_dir,
             skip=skip_ocr,
+            reuse_existing=True,
         )
     ocr_by_asset = _ocr_by_asset(deck)
     deterministic_roles = _image_role_by_asset(deck)
@@ -1325,20 +1345,10 @@ def run_selective_vision(
         thinking_budget=thinking_budget,
         max_output_tokens=max_output_tokens,
     )
-    failures = 0
-    circuit_open = False
     results: list[dict[str, Any]] = []
     pending: list[dict[str, Any]] = []
-    source_path = Path(source).expanduser().resolve()
-    convenience = report.convenience if isinstance(report.convenience, dict) else {}
-    archive = None
-    if convenience.get("adapter") != "pdf":
-        try:
-            archive = zipfile.ZipFile(source_path)
-        except (OSError, RuntimeError, zipfile.BadZipFile, zipfile.LargeZipFile) as exc:
-            report.warnings.append(f"Vision stage could not open source package: {exc}")
-            return results
-    try:
+    queued_bytes = 0
+    if target_slides:
         for slide_id in sorted(target_slides):
             slide_objects = objects_by_slide.get(slide_id, [])
             slide_image_ids = sorted({item["asset_id"] for item in slide_objects if item.get("type") == "image" and item.get("asset_id")})
@@ -1404,17 +1414,15 @@ def run_selective_vision(
                     asset = assets.get(asset_id)
                     if not asset:
                         continue
-                    mime_type = asset.get("content_type")
+                    data, mime_type = report.analysis_image(asset)
                     if mime_type not in SUPPORTED_IMAGE_MIMES:
                         skipped_assets.setdefault(asset_id, []).append("unsupported_image_type")
                         continue
-                    try:
-                        if archive is not None:
-                            data = archive.read(asset["part"])
-                        else:
-                            data = report.asset_bytes_by_id[asset_id]
-                    except (KeyError, OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError, EOFError, ValueError):
+                    if not data:
                         skipped_assets.setdefault(asset_id, []).append("asset_unavailable")
+                        continue
+                    if len(data) > MAX_VISION_REQUEST_BYTES:
+                        skipped_assets.setdefault(asset_id, []).append("image_size_budget")
                         continue
                     images.append(VisionImage(f"asset:{asset_id}", mime_type, data))
                     asset_metadata.append({"asset_id": asset_id, "sha256": hashlib.sha256(data).hexdigest(), "mime_type": mime_type})
@@ -1506,9 +1514,13 @@ def run_selective_vision(
                 continue
             if isinstance(vision_adapter, GeminiVisionAdapter) and not vision_adapter.api_key:
                 status, error, analysis = "unavailable", "GEMINI_API_KEY is not configured", None
-            elif circuit_open:
-                status, error, analysis = "circuit_open", "vision circuit breaker is open", None
+            elif (
+                (job_bytes := sum(len(image.data) for image in images) + len(prompt.encode("utf-8"))) > MAX_VISION_REQUEST_BYTES
+                or queued_bytes + job_bytes > MAX_VISION_QUEUE_BYTES or len(pending) >= MAX_VISION_TARGETS
+            ):
+                status, error, analysis = "unavailable", "vision request budget exceeded", None
             else:
+                queued_bytes += job_bytes
                 pending.append(
                     {
                         "slide_id": slide_id,
@@ -1541,11 +1553,8 @@ def run_selective_vision(
                 )
             )
             _set_slide_visibility(deck, slide_id, "vision", _vision_evidence_status(status))
-    finally:
-        if archive is not None:
-            archive.close()
     if pending:
-        worker_count = min(max(1, max_concurrency), len(pending))
+        worker_count = min(max(1, max_concurrency), len(pending), 8)
         if not isinstance(vision_adapter, GeminiVisionAdapter):
             worker_count = 1
 
@@ -1566,33 +1575,27 @@ def run_selective_vision(
                 timeout=timeout,
                 retries=retries,
                 retry_backoff=retry_backoff,
+                deadline=deadline,
             )
 
-        if worker_count == 1:
-            request_results = []
-            sequential_failures = 0
-            for job in pending:
-                if sequential_failures >= max(1, circuit_breaker_failures):
-                    request_results.append(
-                        {
-                            "status": "circuit_open",
-                            "error": "vision circuit breaker is open",
-                            "analysis": None,
-                            "response_sha256": None,
-                            "usage": None,
-                            "estimated_cost_usd": None,
-                            "request_seconds": 0.0,
-                            "attempts": 0,
-                            "sanitization": None,
-                        }
-                    )
-                    continue
-                request_result = analyze_job(job)
-                request_results.append(request_result)
-                sequential_failures = sequential_failures + 1 if request_result["status"] != "ok" else 0
-        else:
-            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pptx-vision") as executor:
-                request_results = list(executor.map(analyze_job, pending))
+        request_results = []
+        consecutive_failures = 0
+        threshold = max(1, circuit_breaker_failures)
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="pptx-vision") as executor:
+            while len(request_results) < len(pending) and consecutive_failures < threshold and perf_counter() < deadline:
+                start = len(request_results)
+                width = min(worker_count, threshold - consecutive_failures)
+                for result in executor.map(analyze_job, pending[start : start + width]):
+                    request_results.append(result)
+                    consecutive_failures = consecutive_failures + 1 if result["status"] != "ok" else 0
+        unprocessed = len(pending) - len(request_results)
+        circuit_open = consecutive_failures >= threshold
+        request_results.extend({
+            "status": "circuit_open" if circuit_open else "unavailable",
+            "error": "vision circuit breaker is open" if circuit_open else "vision deadline exceeded",
+            "analysis": None, "response_sha256": None, "usage": None, "estimated_cost_usd": None,
+            "request_seconds": 0.0, "attempts": 0, "sanitization": None,
+        } for _ in range(unprocessed))
         for job, request_result in zip(pending, request_results):
             metadata = job["metadata"]
             status = request_result["status"]
@@ -1631,11 +1634,6 @@ def run_selective_vision(
                     )
                 except (OSError, TypeError, ValueError) as exc:
                     report.warnings.append(f"Could not write vision cache for {job['slide_id']}: {exc}")
-                failures = 0
-            else:
-                failures += 1
-                if failures >= max(1, circuit_breaker_failures):
-                    circuit_open = True
             results.append(
                 _upsert_vision_record(
                     deck,

@@ -10,11 +10,12 @@ diagram graphs to deterministic scoring.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 import math
 from pathlib import PurePosixPath
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 
@@ -155,17 +156,36 @@ def _union_area(boxes: Iterable[tuple[float, float, float, float]]) -> float:
     return max(0.0, min(1.0, area))
 
 
-def _facts(deck: Any, slide_id: str, fact_type: str | None = None) -> list[dict[str, Any]]:
-    records = []
-    for record in _get(deck, "rendered_evidence", []) or []:
-        if not isinstance(record, Mapping) or record.get("slide_id") != slide_id:
-            continue
-        value = record.get("value")
-        if not isinstance(value, Mapping):
-            continue
-        if fact_type is None or value.get("type") == fact_type:
-            records.append(dict(record))
-    return records
+class _EvidenceIndex:
+    """Index immutable inputs once for a scoring projection, not once per slide."""
+
+    def __init__(self, deck: Any):
+        self.deck = deck
+        self.facts: dict[tuple[Any, Any], list[Mapping]] = defaultdict(list)
+        self.objects: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        self.assets = {
+            str(item["id"]): item for item in _get(deck, "assets", []) or []
+            if isinstance(item, Mapping) and item.get("id")
+        }
+        self.image_details: dict[str, Mapping] = {}
+        for item in _get(deck, "objects", []) or []:
+            if isinstance(item, Mapping) and isinstance(item.get("slide_id"), str):
+                self.objects[item["slide_id"]].append(dict(item))
+        for entry in _get(deck, "rendered_evidence", []) or []:
+            if not isinstance(entry, Mapping):
+                continue
+            value = entry.get("value")
+            if not isinstance(value, Mapping) or not isinstance(value.get("type"), str):
+                continue
+            slide_id = entry.get("slide_id")
+            if isinstance(slide_id, str):
+                self.facts[slide_id, value["type"]].append(entry)
+            if value["type"] == "image_asset_analysis" and isinstance(value.get("asset_id"), str):
+                self.image_details.setdefault(value["asset_id"], value)
+
+
+def _facts(index: _EvidenceIndex, slide_id: str, fact_type: str) -> Sequence[Mapping]:
+    return index.facts.get((slide_id, fact_type), ())
 
 
 def _fact_value(deck: Any, slide_id: str, fact_type: str) -> dict[str, Any]:
@@ -174,19 +194,11 @@ def _fact_value(deck: Any, slide_id: str, fact_type: str) -> dict[str, Any]:
     return dict(value) if isinstance(value, Mapping) else {}
 
 
-def _objects(deck: Any, slide_id: str) -> list[dict[str, Any]]:
-    return [
-        dict(item)
-        for item in (_get(deck, "objects", []) or [])
-        if isinstance(item, Mapping) and item.get("slide_id") == slide_id
-    ]
-
-
-def _excluded_object_ids(deck: Any, slide_id: str) -> set[str]:
+def _excluded_object_ids(deck: _EvidenceIndex, slide_id: str) -> set[str]:
     excluded: set[str] = set()
     objects = {
         str(item.get("id")): item
-        for item in (_get(deck, "objects", []) or [])
+        for item in deck.objects.get(slide_id, ())
         if isinstance(item, Mapping) and item.get("id")
     }
     occupancy = _fact_value(deck, slide_id, "slide_occupancy")
@@ -382,11 +394,7 @@ def _image_records(
     ocr_by_asset: Mapping[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     by_object_role, by_asset_role = _role_records(deck, slide_id)
-    assets = {
-        str(item.get("id")): dict(item)
-        for item in (_get(deck, "assets", []) or [])
-        if isinstance(item, Mapping) and item.get("id")
-    }
+    assets = deck.assets
     grouped: dict[str, list[tuple[dict[str, Any], tuple[float, float, float, float]]]] = defaultdict(list)
     for item in objects:
         if item.get("id") in excluded or item.get("type") != "image" or not item.get("asset_id"):
@@ -540,11 +548,14 @@ def _slide_metrics(
         whitespace_area_ratio = round(max(0.0, min(1.0, 1.0 - occupied_area_ratio)), 6)
     largest_empty_region_ratio = _round(largest_empty.get("area_ratio"))
     whitespace_balance = _round(whitespace.get("balance"))
-    overlap_area = sum(
-        float(record.get("value", {}).get("intersection_area", 0.0))
-        for record in overlaps
-        if isinstance(record.get("value"), Mapping)
-    )
+    overlap_summary = _fact_value(deck, slide_id, "slide_overlap_summary")
+    overlap_area = _round(overlap_summary.get("intersection_area"))
+    if overlap_area is None:
+        overlap_area = sum(
+            float(record.get("value", {}).get("intersection_area", 0.0))
+            for record in overlaps
+            if isinstance(record.get("value"), Mapping)
+        )
     occupied = max(float(occupied_area_ratio or 0.0), 1e-9)
     overlap_score = min(1.0, overlap_area / occupied)
     sizes = _font_aggregates(objects, excluded)
@@ -638,15 +649,22 @@ def build_evaluator_ir(value: Any) -> EvaluatorIR:
         return EvaluatorIR(deck={"slide_count": 0, "links": [], "media": [], "global_metrics": {}}, slides=[])
 
     slides = [item for item in (_get(deck, "slides", []) or []) if isinstance(item, Mapping)]
+    index = _EvidenceIndex(deck)
     ocr_by_asset = _ocr_by_asset(deck)
+    page_ocr = {
+        item["slide_id"]: item for item in _get(deck, "ocr_evidence", [])
+        if item.get("value", {}).get("type") == "rendered_page_ocr" and item.get("status") == "verified"
+        and (_round(item.get("confidence")) or 0) >= LOW_OCR_CONFIDENCE
+    }
     evaluator_slides: list[dict[str, Any]] = []
     for slide in sorted(slides, key=lambda item: (item.get("number", 0), str(item.get("id", "")))):
         slide_id = str(slide.get("id") or "")
-        objects = _objects(deck, slide_id)
-        excluded = _excluded_object_ids(deck, slide_id)
+        objects = index.objects.get(slide_id, [])
+        excluded = _excluded_object_ids(index, slide_id)
         text_blocks = _text_blocks(objects, excluded)
-        images = _image_records(deck, slide_id, objects, excluded, ocr_by_asset)
+        images = _image_records(index, slide_id, objects, excluded, ocr_by_asset)
         visible_text = "\n".join(item["text"] for item in text_blocks)
+        recovered = page_ocr.get(slide_id) if not visible_text.strip() else None
         slide_links = _slide_links(slide)
         slide_size = _get(deck, "deck", {}).get("slide_size_emu", [None, None])
         if not isinstance(slide_size, (list, tuple)):
@@ -666,15 +684,17 @@ def build_evaluator_ir(value: Any) -> EvaluatorIR:
             {
                 "slide_number": slide.get("number"),
                 "dimensions": dimensions,
-                "rendered_slide_image": _rendered_reference(deck, slide_id),
+                "rendered_slide_image": _rendered_reference(index, slide_id),
                 "visible_text": visible_text,
+                "derived_page_text": recovered["value"].get("text") if recovered else None,
+                "derived_page_text_ref": recovered["id"] if recovered else None,
                 "text_blocks": text_blocks,
-                "title": _title(deck, slide_id, objects),
+                "title": _title(index, slide_id, objects),
                 "slide_type": _slide_type(visible_text, images),
                 "evidence_visibility": dict(slide.get("visual_evidence_visibility", {}))
                 if isinstance(slide.get("visual_evidence_visibility"), Mapping)
                 else {},
-                "metrics": _slide_metrics(deck, slide_id, objects, excluded, images),
+                "metrics": _slide_metrics(index, slide_id, objects, excluded, images),
                 "visual_evidence": images,
                 "tables": _tables(objects, excluded),
                 "links": slide_links,
@@ -702,17 +722,7 @@ def build_evaluator_ir(value: Any) -> EvaluatorIR:
         if asset_id in seen_media:
             continue
         seen_media.add(asset_id)
-        detail = next(
-            (
-                record.get("value", {})
-                for record in (_get(deck, "rendered_evidence", []) or [])
-                if isinstance(record, Mapping)
-                and isinstance(record.get("value"), Mapping)
-                and record["value"].get("type") == "image_asset_analysis"
-                and record["value"].get("asset_id") == asset_id
-            ),
-            {},
-        )
+        detail = index.image_details.get(asset_id, {})
         media.append(
             {
                 "asset_id": asset_id,

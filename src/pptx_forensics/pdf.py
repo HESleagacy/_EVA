@@ -19,6 +19,7 @@ import re
 from typing import Any, Iterable, Mapping
 
 from .extractor import ExtractionError
+from .limits import MAX_DECK_OBJECTS, MAX_DOCUMENT_BYTES, MAX_IMAGE_PIXELS, MAX_OBJECTS_PER_SLIDE, MAX_SLIDES
 from .models import (
     DECKIR_SCHEMA,
     DECKIR_SCHEMA_VERSION,
@@ -32,9 +33,14 @@ from .models import (
 
 PDF_NATIVE_SCHEMA = "pdf-native@1"
 PDF_PARSER_VERSION = "0.1.0"
-MAX_PDF_BYTES = 256 * 1024 * 1024
-MAX_PDF_PAGES = 10_000
-MAX_PDF_OBJECTS = 500_000
+MAX_PDF_BYTES = MAX_DOCUMENT_BYTES
+MAX_PDF_PAGES = MAX_SLIDES
+MAX_PDF_OBJECTS = MAX_DECK_OBJECTS
+MAX_PDF_ANALYSIS_IMAGE_BYTES = 3 * 1024 * 1024
+MAX_PDF_ANALYSIS_TOTAL_BYTES = 24 * 1024 * 1024
+MAX_PDF_DECODED_ASSET_BYTES = 256 * 1024 * 1024
+MAX_PDF_ATTACHMENTS = 128
+MAX_PDF_ATTACHMENT_BYTES = 32 * 1024 * 1024
 _PDF_HEADER = re.compile(rb"^%PDF-(\d+\.\d+)")
 _PAGE_BOX_KEYS = ("/MediaBox", "/CropBox", "/BleedBox", "/TrimBox", "/ArtBox")
 _PATH_PAINT_OPERATORS = frozenset({"S", "s", "f", "F", "f*", "B", "B*", "b", "b*"})
@@ -335,6 +341,8 @@ def _text_spans(page: Any, page_number: int, geometry: Mapping[str, Any], warnin
         value = _text(text)
         if not value or not value.strip():
             return
+        if len(spans) >= MAX_OBJECTS_PER_SLIDE:
+            raise ExtractionError(f"PDF page {page_number} exceeds the text object budget")
         cm_matrix = _matrix(cm) or IDENTITY
         tm_matrix = _matrix(tm) or IDENTITY
         combined = _matrix_multiply(cm_matrix, tm_matrix)
@@ -371,6 +379,8 @@ def _text_spans(page: Any, page_number: int, geometry: Mapping[str, Any], warnin
 
     try:
         extracted = page.extract_text(visitor_text=visitor_text)
+    except ExtractionError:
+        raise
     except Exception as exc:
         warnings.append(f"PDF page {page_number} text extraction failed: {exc}")
         try:
@@ -413,26 +423,39 @@ def _filter_names(value: Any) -> list[str]:
     return [item] if item else []
 
 
-def _image_records(page: Any, page_number: int, warnings: list[str]) -> dict[str, dict[str, Any]]:
+def _image_records(
+    page: Any, page_number: int, warnings: list[str], decoded: dict[str, bytes], remaining: int,
+) -> tuple[dict[str, dict[str, Any]], int]:
     xobjects = _resource_xobjects(page)
+    if len(xobjects) > MAX_OBJECTS_PER_SLIDE:
+        raise ExtractionError(f"PDF page {page_number} exceeds the image resource budget")
     records: dict[str, dict[str, Any]] = {}
     for resource_name, resource in sorted(xobjects.items()):
         xobject = _resolve(resource)
         if not isinstance(xobject, Mapping) or _name(xobject.get("/Subtype")) != "Image":
             continue
-        data = b""
-        if callable(getattr(xobject, "get_data", None)):
+        width = _integer(xobject.get("/Width"), 0) or 0
+        height = _integer(xobject.get("/Height"), 0) or 0
+        if width <= 0 or height <= 0 or width * height > MAX_IMAGE_PIXELS:
+            warnings.append(f"PDF page {page_number} image {resource_name} exceeds the image pixel budget or has invalid dimensions")
+            continue
+        object_ref = _object_ref(resource)
+        reference_key = object_ref["reference"] if object_ref else f"page-{page_number}:{resource_name}"
+        data = decoded.get(reference_key)
+        if data is None:
+            data = b""
             try:
                 # Read the image stream directly. page.images may decode and
                 # re-encode JPX data, which loses the source representation.
-                data = bytes(xobject.get_data())
+                if callable(getattr(xobject, "get_data", None)):
+                    data = bytes(xobject.get_data())
             except Exception as exc:
                 warnings.append(f"PDF page {page_number} image {resource_name} extraction failed: {exc}")
                 data = b""
-        width = _integer(xobject.get("/Width"), 0) if isinstance(xobject, Mapping) else 0
-        height = _integer(xobject.get("/Height"), 0) if isinstance(xobject, Mapping) else 0
-        object_ref = _object_ref(resource)
-        reference_key = object_ref["reference"] if object_ref else f"page-{page_number}:{resource_name}"
+            remaining -= len(data)
+            if remaining < 0:
+                raise ExtractionError("PDF exceeds its decoded asset byte budget")
+            decoded[reference_key] = data
         mime = _image_mime(data, xobject)
         records[resource_name] = {
             "resource_name": resource_name,
@@ -447,7 +470,20 @@ def _image_records(page: Any, page_number: int, warnings: list[str]) -> dict[str
             "bits_per_component": _integer(xobject.get("/BitsPerComponent"), None) if isinstance(xobject, Mapping) else None,
             "has_soft_mask": bool(xobject.get("/SMask")) if isinstance(xobject, Mapping) else False,
         }
-    return records
+    return records, remaining
+
+
+def _pdf_analysis_image(page: Any, resource_name: str) -> bytes | None:
+    """Use pypdf's image conversion as a derived layer, not source evidence."""
+    image = page.images[f"/{resource_name}"].image
+    if image is None or image.width * image.height > MAX_IMAGE_PIXELS:
+        return None
+    rgb = image.convert("RGB")
+    rgb.thumbnail((1600, 1600))
+    output = BytesIO()
+    rgb.save(output, format="PNG")
+    data = output.getvalue()
+    return data if len(data) <= MAX_PDF_ANALYSIS_IMAGE_BYTES else None
 
 
 def _content_records(
@@ -505,6 +541,8 @@ def _content_records(
     for operator_index, (raw_operands, raw_operator) in enumerate(operations):
         operator = _text(raw_operator)
         operator_counts[operator] += 1
+        if len(vector_records) + len(image_occurrences) >= MAX_OBJECTS_PER_SLIDE:
+            raise ExtractionError(f"PDF page {page_number} exceeds the drawing object budget")
         operands = list(raw_operands)
         if operator == "q":
             graphics_stack.append(current_matrix)
@@ -861,23 +899,28 @@ def _embedded_files(root: Any) -> list[dict[str, Any]]:
     if not isinstance(embedded_root, Mapping):
         return []
     pairs: list[tuple[str, Any]] = []
+    seen: set[int] = set()
 
-    def collect(node: Any) -> None:
-        resolved = _resolve(node)
-        if not isinstance(resolved, Mapping):
+    def collect(node: Any, depth: int = 0) -> None:
+        if depth >= 32 or len(pairs) >= MAX_PDF_ATTACHMENTS:
             return
+        resolved = _resolve(node)
+        if not isinstance(resolved, Mapping) or id(resolved) in seen:
+            return
+        seen.add(id(resolved))
         values = _resolve(resolved.get("/Names"))
         if isinstance(values, (list, tuple)):
             values = list(values)
-            for index in range(0, len(values) - 1, 2):
+            for index in range(0, min(len(values) - 1, 2 * (MAX_PDF_ATTACHMENTS - len(pairs))), 2):
                 pairs.append((_text(values[index]), values[index + 1]))
         kids = _resolve(resolved.get("/Kids"))
         if isinstance(kids, (list, tuple)):
             for child in kids:
-                collect(child)
+                collect(child, depth + 1)
 
     collect(embedded_root)
     result: list[dict[str, Any]] = []
+    budget = MAX_PDF_ATTACHMENT_BYTES
     for name, raw_file_spec in pairs:
         file_spec = _resolve(raw_file_spec)
         if not isinstance(file_spec, Mapping):
@@ -886,9 +929,14 @@ def _embedded_files(root: Any) -> list[dict[str, Any]]:
         embedded = _resolve(file_spec.get("/EF"))
         stream = _resolve(embedded.get("/F")) if isinstance(embedded, Mapping) else None
         data = b""
-        if stream is not None and callable(getattr(stream, "get_data", None)):
+        if budget > 0 and stream is not None and callable(getattr(stream, "get_data", None)):
             try:
                 data = bytes(stream.get_data())
+                if len(data) > budget:
+                    data = b""
+                    budget = 0
+                else:
+                    budget -= len(data)
             except Exception:
                 data = b""
         result.append(
@@ -1103,7 +1151,10 @@ def _read_pdf(source: str | Path, max_bytes: int) -> tuple[Path, bytes, str]:
         size = source_path.stat().st_size
         if size > max_bytes:
             raise ExtractionError(f"PDF file exceeds the configured size limit: {size} > {max_bytes} bytes")
-        data = source_path.read_bytes()
+        with source_path.open("rb") as stream:
+            data = stream.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ExtractionError(f"PDF file exceeds the configured size limit: {max_bytes} bytes")
     except ExtractionError:
         raise
     except OSError as exc:
@@ -1120,6 +1171,7 @@ def extract_pdf(
     *,
     include_visual_evidence: bool = True,
     include_native_diagrams: bool = True,
+    include_diagnostics: bool = True,
     password: str | None = None,
     max_bytes: int = MAX_PDF_BYTES,
     max_pages: int = MAX_PDF_PAGES,
@@ -1135,6 +1187,7 @@ def extract_pdf(
         raise ExtractionError("PDF support requires the pypdf package") from exc
 
     source_path, source_bytes, header_version = _read_pdf(source, max_bytes)
+    source_hash = _sha256(source_bytes)
     warnings: list[str] = []
     try:
         reader = PdfReader(BytesIO(source_bytes), strict=False)
@@ -1216,6 +1269,11 @@ def extract_pdf(
     assets: list[dict[str, Any]] = []
     media: list[MediaRecord] = []
     asset_bytes_by_id: dict[str, bytes] = {}
+    analysis_images_by_id: dict[str, bytes] = {}
+    analysis_attempted: set[str] = set()
+    analysis_remaining = MAX_PDF_ANALYSIS_TOTAL_BYTES
+    decoded_assets: dict[str, bytes] = {}
+    remaining_decoded_bytes = MAX_PDF_DECODED_ASSET_BYTES
     asset_by_key: dict[str, str] = {}
     relationships: list[RelationshipRecord] = []
     comments: list[dict[str, Any]] = []
@@ -1237,7 +1295,9 @@ def extract_pdf(
         slide_id = f"slide-{page_number:02d}"
         page_sizes.append(list(geometry["display_size_points"]))
         full_text, spans = _text_spans(page, page_number, geometry, warnings)
-        image_records = _image_records(page, page_number, warnings)
+        image_records, remaining_decoded_bytes = _image_records(
+            page, page_number, warnings, decoded_assets, remaining_decoded_bytes,
+        )
         image_occurrences, vector_records, operator_counts = _content_records(
             page,
             reader,
@@ -1290,6 +1350,7 @@ def extract_pdf(
             )
             page_objects.append(item)
 
+        image_object_count = 0
         for resource_name, image_record in sorted(image_records.items()):
             asset_id = _add_asset(
                 image_record,
@@ -1300,9 +1361,23 @@ def extract_pdf(
                 asset_by_key,
             )
             image_record["asset_id"] = asset_id
+            if include_visual_evidence and resource_name in occurrences_by_resource and image_record["data"] and (
+                image_record["content_type"] not in {"image/png", "image/jpeg", "image/webp", "image/gif"}
+            ) and asset_id not in analysis_attempted and analysis_remaining > 0:
+                analysis_attempted.add(asset_id)
+                try:
+                    raster = _pdf_analysis_image(page, resource_name)
+                    if raster and len(raster) <= analysis_remaining:
+                        analysis_images_by_id[asset_id] = raster
+                        analysis_remaining -= len(raster)
+                except ImportError:
+                    pass  # Pillow is optional and not needed for native extraction.
+                except Exception as exc:
+                    warnings.append(f"PDF page {page_number} analysis image {resource_name} unavailable: {exc}")
             occurrences = occurrences_by_resource.get(resource_name) or [None]
             for occurrence_index, occurrence in enumerate(occurrences, 1):
                 object_order += 1
+                image_object_count += 1
                 if occurrence is None:
                     coordinates = {
                         "bbox": [0.0, 0.0, 0.0, 0.0],
@@ -1330,7 +1405,7 @@ def extract_pdf(
                     "has_soft_mask": image_record.get("has_soft_mask", False),
                 }
                 item = _object_record(
-                    f"{slide_id}-image-{len([obj for obj in page_objects if obj.get('type') == 'image']) + 1:04d}",
+                    f"{slide_id}-image-{image_object_count:04d}",
                     slide_id,
                     "image",
                     "PDF_IMAGE_XOBJECT",
@@ -1402,6 +1477,8 @@ def extract_pdf(
 
         if len(canonical_objects) + len(page_objects) > max_objects:
             raise ExtractionError(f"PDF object count exceeds the configured limit: > {max_objects}")
+        if len(page_objects) > MAX_OBJECTS_PER_SLIDE:
+            raise ExtractionError(f"PDF page {page_number} exceeds the {MAX_OBJECTS_PER_SLIDE}-object limit")
         canonical_objects.extend(page_objects)
         page_native = {
             **geometry,
@@ -1548,7 +1625,7 @@ def extract_pdf(
             "schema_version": DECKIR_SCHEMA_VERSION,
             "name": source_path.name,
             "source": source_path.name,
-            "source_sha256": _sha256(source_bytes),
+            "source_sha256": source_hash,
             "source_format": "pdf",
             "slide_count": page_count,
             "page_count": page_count,
@@ -1575,7 +1652,7 @@ def extract_pdf(
             "adapter": "pypdf",
             "dependencies": _dependency_versions(),
             "source_name": source_path.name,
-            "source_sha256": _sha256(source_bytes),
+            "source_sha256": source_hash,
             "package_parts": [
                 {
                     "name": canonical_part.name,
@@ -1602,14 +1679,14 @@ def extract_pdf(
             for asset in canonical.assets
             if asset.get("id") in asset_bytes_by_id
         }
-        add_native_visual_evidence(canonical, bytes_by_part)
+        add_native_visual_evidence(canonical, bytes_by_part, include_diagnostics=include_diagnostics)
     # PDF vector paths are already retained as native objects. The OOXML
     # SmartArt/chart reconstruction branch is intentionally not applied.
     canonical.validate()
 
     report = ExtractionReport(
         source=str(source_path),
-        source_sha256=_sha256(source_bytes),
+        source_sha256=source_hash,
         parser_version=PDF_PARSER_VERSION,
         dependencies=_dependency_versions(),
         package_parts=[canonical_part],
@@ -1625,6 +1702,7 @@ def extract_pdf(
         warnings=warnings,
         canonical=canonical,
         asset_bytes_by_id=asset_bytes_by_id,
+        analysis_images_by_id=analysis_images_by_id,
     )
     if evidence_dir is not None:
         destination = Path(evidence_dir).expanduser().resolve()
